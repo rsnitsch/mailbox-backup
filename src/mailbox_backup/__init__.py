@@ -171,7 +171,7 @@ def decode_mutf7(text: str) -> str:
                 b64_part = text[i + 1 : end].replace(",", "/")
                 b64_part += "=" * ((4 - len(b64_part) % 4) % 4)
                 try:
-                    decoded = base64.b64decode(b64_part).decode("utf-16-be")
+                    decoded = base64.b64decode(b64_part, validate=True).decode("utf-16-be")
                     result.append(decoded)
                 except (binascii.Error, UnicodeDecodeError):
                     result.append(text[i : end + 1])
@@ -184,13 +184,27 @@ def decode_mutf7(text: str) -> str:
 
 def decode_mime_words(value: str | None, fallback: str = "unknown") -> str:
     """Decode MIME encoded-word headers (e.g. =?UTF-8?Q?...?=)."""
+
+    def _decode_bytes_fallback(data: bytes) -> str:
+        """Decode unknown 8-bit header bytes, preferring UTF-8 with cp1252 fallback."""
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            return data.decode("cp1252", errors="replace")
+
     if not value:
         return fallback
     fragments = decode_header(value)
     decoded_parts = []
     for fragment, encoding in fragments:
         if isinstance(fragment, bytes):
-            decoded_parts.append(fragment.decode(encoding or "utf-8", errors="replace"))
+            if not encoding or encoding.lower() == "unknown-8bit":
+                decoded_parts.append(_decode_bytes_fallback(fragment))
+            else:
+                try:
+                    decoded_parts.append(fragment.decode(encoding, errors="replace"))
+                except LookupError:
+                    decoded_parts.append(_decode_bytes_fallback(fragment))
         else:
             decoded_parts.append(fragment)
     text = "".join(decoded_parts).strip()
