@@ -1,0 +1,51 @@
+[tool.poe.tasks.lint]
+sequence = [
+    {"cmd" = "pyrefly check"},
+    {"cmd" = "ruff check"}
+]
+ignore_fail = "return_non_zero"
+help = "Run pyrefly and ruff checks"
+
+[tool.poe.tasks.test]
+cmd = "pytest -v"
+help = "Run test suite"
+
+[tool.poe.tasks.test-312]
+cmd = "uv run --python 3.12 pytest -v"
+help = "Run test suite using Python 3.12"
+executor = "simple"
+env = { UV_PROJECT_ENVIRONMENT = ".venvs/3.12" }
+
+[tool.poe.tasks.test-313]
+cmd = "uv run --python 3.13 pytest -v"
+help = "Run test suite using Python 3.13"
+executor = "simple"
+env = { UV_PROJECT_ENVIRONMENT = ".venvs/3.13" }
+
+[tool.poe.tasks.test-314]
+cmd = "uv run --python 3.14 pytest -v"
+help = "Run test suite using Python 3.14"
+executor = "simple"
+env = { UV_PROJECT_ENVIRONMENT = ".venvs/3.14" }
+
+[tool.poe.tasks.test-315]
+cmd = "uv run --python 3.15 pytest -v"
+help = "Run test suite using Python 3.15"
+executor = "simple"
+env = { UV_PROJECT_ENVIRONMENT = ".venvs/3.15" }
+
+[tool.poe.tasks.test-all]
+sequence = [
+    "test-312 $POE_EXTRA_ARGS",
+    "test-313 $POE_EXTRA_ARGS",
+    "test-314 $POE_EXTRA_ARGS",
+    "test-315 $POE_EXTRA_ARGS",
+]
+help = "Run test suite across Python 3.12-3.15"
+
+[tool.poe.tasks.upgrade]
+sequence = [
+    { cmd = "uv lock --upgrade" },
+    { ref = "test-all" },
+]
+help = "Run uv lock --upgrade followed by tests on all Python versions"
