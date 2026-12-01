@@ -37,7 +37,7 @@ logger = logging.getLogger(__name__)
 
 try:
     __version__ = version("mailbox-backup")
-except PackageNotFoundError:
+except PackageNotFoundError:  # pragma: no cover
     __version__ = "unknown"
 
 DEFAULT_FILENAME_TEMPLATE = "{date}-{time} {subject:.80} ({sender})"
@@ -778,9 +778,9 @@ def _run() -> None:
 def main() -> None:
     try:
         _run()
-    except KeyboardInterrupt:
+    except KeyboardInterrupt:  # pragma: no cover
         print("\nInterrupted by user.", file=sys.stderr)
 
 
-if __name__ == "__main__":
+if __name__ == "__main__":  # pragma: no cover
     main()
