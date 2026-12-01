@@ -1,9 +1,11 @@
 # mailbox-backup
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
+[![PyPI - Version](https://img.shields.io/pypi/v/mailbox-backup.svg)](https://pypi.org/project/mailbox-backup/)
 [![Python](https://img.shields.io/badge/Python-3.12%20%7C%203.13%20%7C%203.14%20%7C%203.15-blue.svg)](https://www.python.org/)
+[![Tests](https://github.com/rsnitsch/mailbox-backup/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/rsnitsch/mailbox-backup/actions/workflows/test.yml)
 [![uv](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/uv/main/assets/badge/v0.json)](https://github.com/astral-sh/uv)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 
 A fast, reliable CLI tool to back up entire IMAP mailboxes to individual `.eml` (RFC 822) files while preserving the
 remote folder hierarchy.
@@ -25,13 +27,15 @@ remote folder hierarchy.
 
 ## Installation
 
-Requires Python 3.12+ and [`uv`](https://github.com/astral-sh/uv):
+Requires Python 3.12+. The easiest way to run `mailbox-backup` without a manual installation is via `uvx` (included with
+[`uv`](https://github.com/astral-sh/uv)):
 
 ```bash
-git clone https://github.com/rsnitsch/mailbox-backup.git
-cd mailbox-backup
-uv sync
+uvx mailbox-backup --help
 ```
+
+Alternatively, you can use `pipx run mailbox-backup`, or install it permanently via `uv tool install mailbox-backup`,
+`pipx install mailbox-backup`, or `pip install mailbox-backup`.
 
 ## Usage
 
@@ -40,7 +44,7 @@ uv sync
 Inspect all available remote folders (sorted alphabetically) and their message counts before running a backup:
 
 ```bash
-uv run mailbox-backup list \
+uvx mailbox-backup list \
   --host imap.example.com \
   --user user@example.com \
   --password-file ./password.txt
@@ -49,7 +53,7 @@ uv run mailbox-backup list \
 ### Back up a mailbox
 
 ```bash
-uv run mailbox-backup backup \
+uvx mailbox-backup backup \
   --host imap.example.com \
   --user user@example.com \
   --password-file ./password.txt \
@@ -61,7 +65,7 @@ If neither `--password` nor `--password-file` is provided, the tool will securel
 ### Custom filename format & exclusions
 
 ```bash
-uv run mailbox-backup backup \
+uvx mailbox-backup backup \
   --host imap.example.com \
   --user user@example.com \
   --password-file ./password.txt \
@@ -80,7 +84,7 @@ If you change `--format`, `--date-format`, or `--time-format` after an initial b
 `--update-existing-filenames` to rename already downloaded `.eml` files locally without re-downloading them:
 
 ```bash
-uv run mailbox-backup backup \
+uvx mailbox-backup backup \
   --host imap.example.com \
   --user user@example.com \
   --password-file ./password.txt \

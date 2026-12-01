@@ -1,6 +1,6 @@
 [project]
 name = "mailbox-backup"
-version = "0.1.0"
+version = "0.2.0"
 description = "Create a local copy of your e-mail account via IMAP"
 readme = "README.md"
 license = "MIT"
@@ -37,12 +37,30 @@ dependencies = [
     "tqdm>=4.70.1",
 ]
 
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-cov>=7.1.0",
+]
+
 [project.scripts]
 mailbox-backup = "mailbox_backup:main"
 
 [build-system]
 requires = ["uv_build>=0.13.10,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.coverage.run]
+branch = true
+source = ["src"]
+
+[tool.coverage.report]
+show_missing = true
+#fail_under = 80
+
+[tool.pyrefly]
+preset = "strict"
+python-version = "3.12"
 
 [tool.ruff]
 line-length = 120
