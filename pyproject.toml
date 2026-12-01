@@ -40,8 +40,10 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "pyrefly>=1.5.1",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
+    "ruff>=0.17.6",
     "types-tqdm>=4.70.0.20261201",
 ]
 
