@@ -30,6 +30,7 @@ classifiers = [
     "Programming Language :: Python :: 3.14",
     "Programming Language :: Python :: 3.15",
     "Topic :: Communications :: Email",
+    "Topic :: Communications :: Email :: Post-Office :: IMAP",
     "Topic :: System :: Archiving :: Backup",
     "Topic :: Utilities",
 ]
