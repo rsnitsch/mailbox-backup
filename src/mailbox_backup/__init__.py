@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+import argparse
+import base64
+import email
+import fnmatch
+import getpass
+import imaplib
+import json
+import logging
+import os
+import re
+import sys
+from email.header import decode_header
+from email.message import Message
+from email.parser import BytesHeaderParser
+from email.utils import parseaddr, parsedate_to_datetime
+from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_FILENAME_TEMPLATE = "{date}-{time}_{subject:.50}"
+DEFAULT_DATE_FORMAT = "%Y%m%d"
+DEFAULT_TIME_FORMAT = "%H%M%S"
+
+INDEX_FILENAME = ".imap_index.json"
+MAX_FILENAME_BYTES = 255
+WINDOWS_MAX_PATH = 255
+WINDOWS_RESERVED_NAMES = {
+    "CON",
+    "PRN",
+    "AUX",
+    "NUL",
+    *(f"COM{i}" for i in range(1, 10)),
+    *(f"LPT{i}" for i in range(1, 10)),
+}
+
+
+def decode_mutf7(text: str) -> str:
+    """Decode IMAP modified UTF-7 folder names into standard Unicode strings."""
+    result = []
+    i = 0
+    length = len(text)
+    while i < length:
+        if text[i] == "&":
+            end = text.find("-", i)
+            if end == -1:
+                result.append(text[i:])
+                break
+            if end == i + 1:
+                result.append("&")
+            else:
+                b64_part = text[i + 1 : end].replace(",", "/")
+                b64_part += "=" * ((4 - len(b64_part) % 4) % 4)
+                try:
+                    decoded = base64.b64decode(b64_part).decode("utf-16-be")
+                    result.append(decoded)
+                except Exception:
+                    result.append(text[i : end + 1])
+            i = end + 1
+        else:
+            result.append(text[i])
+            i += 1
+    return "".join(result)
+
+
+def decode_mime_words(value: str | None, fallback: str = "unknown") -> str:
+    """Decode MIME encoded-word headers (e.g. =?UTF-8?Q?...?=)."""
+    if not value:
+        return fallback
+    fragments = decode_header(value)
+    decoded_parts = []
+    for fragment, encoding in fragments:
+        if isinstance(fragment, bytes):
+            decoded_parts.append(fragment.decode(encoding or "utf-8", errors="replace"))
+        else:
+            decoded_parts.append(fragment)
+    text = "".join(decoded_parts).strip()
+    return text if text else fallback
+
+
+def extract_address(header_value: str | None) -> str:
+    """Extract a clean email address or display name from From/To headers."""
+    if not header_value:
+        return "unknown"
+    decoded = decode_mime_words(header_value, fallback="unknown")
+    name, addr = parseaddr(decoded)
+    return addr if addr else (name or "unknown")
+
+
+def sanitize_component(name: str, max_len: int | None = None) -> str:
+    """Sanitize a string so it is safe as a filename or directory name on Windows/Linux/macOS."""
+    cleaned = re.sub(r'[\\/*?:"<>|\x00-\x1f]+', "_", name)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
+    if max_len is not None and len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip(" .")
+    if not cleaned:
+        return "unnamed"
+    if cleaned.upper() in WINDOWS_RESERVED_NAMES:
+        cleaned = f"_{cleaned}"
+    return cleaned
+
+
+def truncate_utf8_bytes(text: str, max_bytes: int) -> str:
+    """Truncate a string so its UTF-8 encoding does not exceed max_bytes."""
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    return encoded[:max_bytes].decode("utf-8", errors="ignore").strip(" .")
+
+
+def resolve_unique_path(
+    folder_path: Path,
+    base_name: str,
+    ext: str = ".eml",
+    current_path: Path | None = None,
+) -> Path:
+    """Return a non-colliding Path respecting OS filename byte limits and Windows MAX_PATH."""
+    reserve_suffix = len(ext.encode("utf-8")) + 6
+    max_bytes = MAX_FILENAME_BYTES - reserve_suffix
+
+    if os.name == "nt":
+        abs_dir_len = len(str(folder_path.resolve())) + 1
+        max_chars = WINDOWS_MAX_PATH - abs_dir_len - len(ext) - 6
+        if max_chars < 10:
+            raise OSError(f"Directory path too deep for Windows MAX_PATH: {folder_path.resolve()}")
+        base_name = base_name[:max_chars].strip(" .")
+
+    safe_base = truncate_utf8_bytes(base_name, max_bytes) or "unnamed"
+
+    candidate = folder_path / f"{safe_base}{ext}"
+    counter = 2
+    while candidate.exists() and candidate != current_path:
+        candidate = folder_path / f"{safe_base}-{counter}{ext}"
+        counter += 1
+    return candidate
+
+
+def build_base_filename(msg: Message, uid: str, args: argparse.Namespace) -> str:
+    """Build sanitized base filename from email headers using CLI format options."""
+    date_str = "0000-00-00"
+    time_str = "0000"
+    if msg["Date"]:
+        try:
+            dt = parsedate_to_datetime(msg["Date"])
+            date_str = dt.strftime(args.date_format)
+            time_str = dt.strftime(args.time_format)
+        except Exception:
+            logger.debug("Could not parse Date header for UID %s: %s", uid, msg["Date"])
+
+    fields = {
+        "date": sanitize_component(date_str),
+        "time": sanitize_component(time_str),
+        "sender": sanitize_component(extract_address(msg["From"])),
+        "recipient": sanitize_component(extract_address(msg["To"])),
+        "subject": sanitize_component(decode_mime_words(msg["Subject"], "no_subject")),
+        "uid": uid,
+    }
+
+    try:
+        return sanitize_component(args.format.format(**fields))
+    except KeyError as exc:
+        logger.error("Invalid placeholder in --format: %s", exc)
+        sys.exit(1)
+
+
+def parse_folder_list(raw_folders: list[bytes]) -> list[tuple[str, str]]:
+    """Parse IMAP LIST output into a list of (delimiter, raw_folder_name) tuples."""
+    folders: list[tuple[str, str]] = []
+    pattern = re.compile(r'^\([^)]*\)\s+(?:"([^"]+)"|NIL)\s+(?:"(.*)"|(.*))$')
+    for item in raw_folders:
+        decoded = item.decode("ascii", errors="replace").strip()
+        match = pattern.match(decoded)
+        if not match:
+            logger.debug("Could not parse folder line: %s", decoded)
+            continue
+        delimiter = match.group(1) or "/"
+        folder_name = match.group(2) if match.group(2) is not None else match.group(3)
+        if folder_name:
+            folders.append((delimiter, folder_name))
+    return folders
+
+
+def is_excluded(folder_display_name: str, raw_name: str, patterns: list[str]) -> bool:
+    """Check if a folder matches any user-supplied exclusion pattern."""
+    for pat in patterns:
+        if fnmatch.fnmatch(folder_display_name, pat) or fnmatch.fnmatch(raw_name, pat):
+            return True
+    return False
+
+
+def fetch_uid_sizes(imap: imaplib.IMAP4_SSL) -> dict[str, int]:
+    """Fetch mapping of UID -> RFC822.SIZE for all messages in the currently selected folder."""
+    status, data = imap.uid("fetch", "1:*", "(UID RFC822.SIZE)")
+    if status != "OK" or not data or data == [None]:
+        return {}
+
+    uid_sizes: dict[str, int] = {}
+    uid_pattern = re.compile(rb"UID\s+(\d+)")
+    size_pattern = re.compile(rb"RFC822\.SIZE\s+(\d+)")
+
+    for item in data:
+        raw_line = item[0] if isinstance(item, tuple) else item
+        if not isinstance(raw_line, bytes):
+            continue
+        uid_match = uid_pattern.search(raw_line)
+        size_match = size_pattern.search(raw_line)
+        if uid_match and size_match:
+            uid_sizes[uid_match.group(1).decode("ascii")] = int(size_match.group(1))
+    return uid_sizes
+
+
+def load_password(args: argparse.Namespace) -> str:
+    """Resolve IMAP password from CLI arg, file, or interactive prompt."""
+    if args.password_file:
+        pw_path: Path = args.password_file
+        if not pw_path.is_file():
+            logger.error("Password file not found: %s", pw_path)
+            sys.exit(1)
+        return pw_path.read_text(encoding="utf-8").strip()
+    if args.password:
+        return args.password
+    return getpass.getpass(f"IMAP password for {args.user}: ")
+
+
+def cmd_list(imap: imaplib.IMAP4_SSL, excludes: list[str]) -> None:
+    """List all remote folders alphabetically with their message counts."""
+    status, raw_folders = imap.list()
+    if status != "OK" or not raw_folders:
+        logger.error("Failed to retrieve folder list.")
+        return
+
+    folders = parse_folder_list(raw_folders)
+    decoded_folders = sorted(
+        ((decode_mutf7(raw_name), raw_name) for _, raw_name in folders),
+        key=lambda item: item[0].casefold(),
+    )
+
+    logger.info("%-50s | %10s", "Remote Folder", "Messages")
+    logger.info("-" * 63)
+
+    total = 0
+    for display_name, raw_name in decoded_folders:
+        if is_excluded(display_name, raw_name, excludes):
+            logger.debug("Excluded folder: %s", display_name)
+            continue
+
+        sel_status, count_data = imap.select(f'"{raw_name}"', readonly=True)
+        if sel_status != "OK":
+            logger.info("%-50s | %10s", display_name, "N/A")
+            continue
+
+        count = int(count_data[0])
+        total += count
+        logger.info("%-50s | %10d", display_name, count)
+
+    logger.info("-" * 63)
+    logger.info("%-50s | %10d", "TOTAL", total)
+
+
+def cmd_backup(imap: imaplib.IMAP4_SSL, args: argparse.Namespace) -> None:
+    """Download all non-excluded folders into local .eml files with size verification."""
+    status, raw_folders = imap.list()
+    if status != "OK" or not raw_folders:
+        logger.error("Failed to retrieve folder list.")
+        return
+
+    folders = parse_folder_list(raw_folders)
+    header_parser = BytesHeaderParser()
+    summary: list[tuple[str, int, int, int, int, int]] = []
+
+    for delimiter, raw_name in folders:
+        display_name = decode_mutf7(raw_name)
+        if is_excluded(display_name, raw_name, args.exclude):
+            logger.info("Skipping excluded folder: %s", display_name)
+            continue
+
+        sel_status, count_data = imap.select(f'"{raw_name}"', readonly=True)
+        if sel_status != "OK":
+            logger.warning("Skipping unselectable folder: %s", display_name)
+            continue
+
+        server_count = int(count_data[0])
+        parts = [sanitize_component(p, max_len=60) for p in display_name.split(delimiter)]
+        folder_path = args.out.joinpath(*parts)
+        folder_path.mkdir(parents=True, exist_ok=True)
+
+        index_path = folder_path / INDEX_FILENAME
+        uid_index: dict[str, str] = {}
+        if index_path.is_file():
+            try:
+                uid_index = json.loads(index_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                logger.warning("Corrupted index in %s, rebuilding.", folder_path)
+
+        uid_sizes = fetch_uid_sizes(imap) if server_count > 0 else {}
+        skipped = 0
+        renamed = 0
+        downloaded = 0
+
+        for uid, remote_size in uid_sizes.items():
+            existing_name = uid_index.get(uid)
+            if existing_name:
+                existing_file = folder_path / existing_name
+                if existing_file.is_file() and existing_file.stat().st_size == remote_size:
+                    if args.update_existing_filenames:
+                        with existing_file.open("rb") as fh:
+                            msg_headers = header_parser.parse(fh)
+                        base_name = build_base_filename(msg_headers, uid, args)
+                        new_path = resolve_unique_path(
+                            folder_path,
+                            base_name,
+                            ext=".eml",
+                            current_path=existing_file,
+                        )
+                        if new_path != existing_file:
+                            existing_file.rename(new_path)
+                            uid_index[uid] = new_path.name
+                            renamed += 1
+                            logger.debug(
+                                "Renamed UID %s: %s -> %s",
+                                uid,
+                                existing_file.name,
+                                new_path.name,
+                            )
+                        else:
+                            skipped += 1
+                    else:
+                        skipped += 1
+                        logger.debug(
+                            "Skipping UID %s (%s, %d bytes)",
+                            uid,
+                            existing_name,
+                            remote_size,
+                        )
+                    continue
+
+                logger.debug(
+                    "Size mismatch or missing file for UID %s (expected %d bytes). Re-downloading.",
+                    uid,
+                    remote_size,
+                )
+
+            res, msg_data = imap.uid("fetch", uid, "(RFC822)")
+            if res != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                logger.warning("Failed to fetch UID %s in '%s'", uid, display_name)
+                continue
+
+            raw_email = msg_data[0][1]
+            msg = email.message_from_bytes(raw_email)
+            base_name = build_base_filename(msg, uid, args)
+
+            existing_path = (folder_path / existing_name) if existing_name else None
+            if existing_path and existing_path.is_file() and not args.update_existing_filenames:
+                target_file = existing_path
+            else:
+                target_file = resolve_unique_path(folder_path, base_name, ext=".eml", current_path=existing_path)
+                if existing_path and existing_path.is_file() and target_file != existing_path:
+                    existing_path.unlink()
+
+            target_file.write_bytes(raw_email)
+            uid_index[uid] = target_file.name
+            downloaded += 1
+            logger.debug("Saved UID %s -> %s (%d bytes)", uid, target_file.name, len(raw_email))
+
+        index_path.write_text(json.dumps(uid_index, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        local_eml_count = sum(1 for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml")
+        summary.append((display_name, server_count, local_eml_count, skipped, renamed, downloaded))
+        logger.info(
+            "Folder '%s': server=%d, local=%d (skipped=%d, renamed=%d, new=%d)",
+            display_name,
+            server_count,
+            local_eml_count,
+            skipped,
+            renamed,
+            downloaded,
+        )
+
+    logger.info("")
+    logger.info(
+        "%-36s | %7s | %7s | %7s | %7s | %7s | %s",
+        "Folder",
+        "Server",
+        "Local",
+        "Skipped",
+        "Renamed",
+        "New",
+        "Status",
+    )
+    logger.info("-" * 98)
+    for name, srv, loc, skp, ren, dwn in summary:
+        status_str = "OK" if srv == loc else ("LOCAL_EXTRA" if loc > srv else "MISMATCH")
+        logger.info(
+            "%-36s | %7d | %7d | %7d | %7d | %7d | %s",
+            name[:36],
+            srv,
+            loc,
+            skp,
+            ren,
+            dwn,
+            status_str,
+        )
+
+
+def _add_common_arguments(target: argparse.ArgumentParser, *, is_subparser: bool = False) -> None:
+    """Register common CLI options on either the root parser or a subparser."""
+
+    # Use SUPPRESS on subparsers so they do not overwrite values parsed by the root parser
+    def default(val: object) -> object:
+        return argparse.SUPPRESS if is_subparser else val
+
+    group = target.add_argument_group("common options")
+    group.add_argument("--host", default=default(None), help="IMAP server hostname (required)")
+    group.add_argument(
+        "--port",
+        type=int,
+        default=default(993),
+        help="IMAP SSL port (default: 993)",
+    )
+    group.add_argument("--user", default=default(None), help="IMAP username / email (required)")
+    pw_group = group.add_mutually_exclusive_group()
+    pw_group.add_argument("--password", default=default(None), help="IMAP password")
+    pw_group.add_argument(
+        "--password-file",
+        type=Path,
+        default=default(None),
+        help="Path to file containing IMAP password",
+    )
+    group.add_argument(
+        "-e",
+        "--exclude",
+        action="append",
+        default=default([]),
+        help="Folder name or glob pattern to exclude (can be specified multiple times)",
+    )
+    group.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=default(False),
+        help="Enable debug logging",
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mailbox-backup",
+        description="IMAP mailbox to .eml backup CLI.",
+    )
+    _add_common_arguments(parser, is_subparser=False)
+
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    p_list = subparsers.add_parser("list", help="List remote folders and message counts")
+    _add_common_arguments(p_list, is_subparser=True)
+
+    p_backup = subparsers.add_parser("backup", help="Backup mailbox to .eml files")
+    _add_common_arguments(p_backup, is_subparser=True)
+    p_backup.add_argument("--out", type=Path, required=True, help="Output directory")
+    p_backup.add_argument(
+        "--format",
+        default=DEFAULT_FILENAME_TEMPLATE,
+        help=(
+            "Filename template without extension. "
+            "Placeholders: {date}, {time}, {sender}, {recipient}, {subject}, {uid} "
+            "(default: %(default)s)"
+        ),
+    )
+    p_backup.add_argument(
+        "--date-format",
+        default=DEFAULT_DATE_FORMAT,
+        help="strftime format for {date} (default: %(default)s)",
+    )
+    p_backup.add_argument(
+        "--time-format",
+        default=DEFAULT_TIME_FORMAT,
+        help="strftime format for {time} (default: %(default)s)",
+    )
+    p_backup.add_argument(
+        "--update-existing-filenames",
+        action="store_true",
+        help="Rename already downloaded .eml files locally if they do not match the current --format",
+    )
+
+    return parser
+
+
+def main() -> None:
+    parser = build_parser()
+    args = parser.parse_args()
+
+    if not args.host or not args.user:
+        parser.error("the following arguments are required: --host, --user")
+
+    log_format = "%(levelname)s: %(message)s" if args.verbose else "%(message)s"
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format=log_format)
+
+    password = load_password(args)
+
+    with imaplib.IMAP4_SSL(args.host, args.port) as imap:
+        imap.login(args.user, password)
+        logger.debug("Connected to %s:%d as %s", args.host, args.port, args.user)
+
+        if args.command == "list":
+            cmd_list(imap, args.exclude)
+        elif args.command == "backup":
+            cmd_backup(imap, args)
+
+
+if __name__ == "__main__":
+    main()
