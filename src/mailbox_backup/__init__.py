@@ -431,13 +431,17 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
         return
 
     folders = parse_folder_list(raw_folders)
+    decoded_folders = sorted(
+        ((decode_mutf7(raw_name), raw_name, delimiter) for delimiter, raw_name in folders),
+        key=lambda item: item[0].casefold(),
+    )
+
     header_parser = BytesHeaderParser()
     summary: list[tuple[str, int, int, int, int, int]] = []
 
     # Pre-scan selectable folders to determine total remote message count
     folder_plan: list[tuple[str, str, str, int]] = []
-    for delimiter, raw_name in folders:
-        display_name = decode_mutf7(raw_name)
+    for display_name, raw_name, delimiter in decoded_folders:
         if is_excluded(display_name, delimiter, args.exclude):
             logger.info("Skipping excluded folder: %s", display_name)
             continue
