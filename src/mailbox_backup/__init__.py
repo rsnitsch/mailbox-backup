@@ -14,12 +14,18 @@ from email.header import decode_header
 from email.message import Message
 from email.parser import BytesHeaderParser
 from email.utils import parseaddr, parsedate_to_datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
 
 logger = logging.getLogger(__name__)
+
+try:
+    __version__ = version("mailbox-backup")
+except PackageNotFoundError:
+    __version__ = "unknown"
 
 DEFAULT_FILENAME_TEMPLATE = "{date}-{time}_{subject:.80} ({sender})"
 DEFAULT_DATE_FORMAT = "%Y%m%d"
@@ -501,6 +507,11 @@ def _add_common_arguments(target: argparse.ArgumentParser, *, is_subparser: bool
         default=default(False),
         help="Enable debug logging",
     )
+    group.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -555,6 +566,7 @@ def main() -> None:
 
     log_format = "%(levelname)s: %(message)s" if args.verbose else "%(message)s"
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format=log_format)
+    logger.info("mailbox-backup %s", __version__)
 
     password = load_password(args)
 
