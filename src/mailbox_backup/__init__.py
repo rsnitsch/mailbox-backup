@@ -21,7 +21,7 @@ from tqdm.contrib.logging import logging_redirect_tqdm
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_FILENAME_TEMPLATE = "{date}-{time}_{subject:.50}"
+DEFAULT_FILENAME_TEMPLATE = "{date}-{time}_{subject:.80} ({sender})"
 DEFAULT_DATE_FORMAT = "%Y%m%d"
 DEFAULT_TIME_FORMAT = "%H%M%S"
 
