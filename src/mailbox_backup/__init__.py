@@ -315,6 +315,17 @@ def cmd_backup(imap: imaplib.IMAP4_SSL, args: argparse.Namespace) -> None:
 
             parts = [sanitize_component(p, max_len=60) for p in display_name.split(delimiter)]
             folder_path = args.out.joinpath(*parts)
+
+            if server_count == 0:
+                local_eml_count = (
+                    sum(1 for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml")
+                    if folder_path.is_dir()
+                    else 0
+                )
+                summary.append((display_name, 0, local_eml_count, 0, 0, 0))
+                logger.debug("Skipping empty folder: %s", display_name)
+                continue
+
             folder_path.mkdir(parents=True, exist_ok=True)
 
             index_path = folder_path / INDEX_FILENAME
