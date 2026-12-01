@@ -111,7 +111,7 @@ class ImapSession:
         if self.conn is not None:
             try:
                 self.conn.logout()
-            except Exception:
+            except (imaplib.IMAP4.error, OSError):
                 pass
             self.conn = None
 
