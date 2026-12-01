@@ -1,4 +1,10 @@
 #!/usr/bin/env python3
+"""
+Create a local copy of your e-mail account via IMAP.
+
+Copyright (C) 2026 Robert Nitsch
+"""
+
 import argparse
 import base64
 import email
