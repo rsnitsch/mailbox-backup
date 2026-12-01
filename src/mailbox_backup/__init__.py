@@ -7,6 +7,7 @@ Copyright (C) 2026 Robert Nitsch
 
 import argparse
 import base64
+import binascii
 import email
 import fnmatch
 import getpass
@@ -18,6 +19,7 @@ import re
 import sys
 import time
 import unicodedata
+from collections.abc import Callable
 from datetime import datetime
 from email.header import decode_header
 from email.message import Message
@@ -25,7 +27,8 @@ from email.parser import BytesHeaderParser
 from email.utils import parseaddr, parsedate_to_datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from types import TracebackType
+from typing import Any, Self, TypeVar
 
 from tqdm import tqdm
 from tqdm.contrib.logging import logging_redirect_tqdm
@@ -80,11 +83,13 @@ class ImapSession:
         self.conn: imaplib.IMAP4_SSL | None = None
         self.current_folder: str | None = None
 
-    def __enter__(self) -> "ImapSession":
+    def __enter__(self) -> Self:
         self.connect()
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+    def __exit__(
+        self, exc_type: type[BaseException] | None, exc_val: BaseException | None, exc_tb: TracebackType | None
+    ) -> None:
         self.close()
 
     def connect(self) -> None:
@@ -168,7 +173,7 @@ def decode_mutf7(text: str) -> str:
                 try:
                     decoded = base64.b64decode(b64_part).decode("utf-16-be")
                     result.append(decoded)
-                except Exception:
+                except (binascii.Error, UnicodeDecodeError):
                     result.append(text[i : end + 1])
             i = end + 1
         else:
@@ -208,7 +213,7 @@ def extract_message_datetime(msg: Message, uid: str) -> datetime | None:
         if raw:
             try:
                 return parsedate_to_datetime(raw)
-            except Exception:
+            except ValueError:
                 logger.debug("Could not parse %s header for UID %s: %s", header, uid, raw)
 
     # Fallback: parse timestamp after the last semicolon in Received headers (newest first)
@@ -218,7 +223,7 @@ def extract_message_datetime(msg: Message, uid: str) -> datetime | None:
         date_part = received.rsplit(";", 1)[1].strip()
         try:
             return parsedate_to_datetime(date_part)
-        except Exception:
+        except ValueError:
             logger.debug("Could not parse Received date for UID %s: %s", uid, date_part)
 
     return None
