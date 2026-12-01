@@ -14,11 +14,20 @@ from email.header import decode_header
 from email.message import Message
 from email.parser import BytesHeaderParser
 from email.utils import parseaddr, parsedate_to_datetime
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
+
+from tqdm import tqdm
+from tqdm.contrib.logging import logging_redirect_tqdm
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_FILENAME_TEMPLATE = "{date}-{time}_{subject:.50}"
+try:
+    __version__ = version("mailbox-backup")
+except PackageNotFoundError:
+    __version__ = "unknown"
+
+DEFAULT_FILENAME_TEMPLATE = "{date}-{time}_{subject:.80} ({sender})"
 DEFAULT_DATE_FORMAT = "%Y%m%d"
 DEFAULT_TIME_FORMAT = "%H%M%S"
 
@@ -180,11 +189,29 @@ def parse_folder_list(raw_folders: list[bytes]) -> list[tuple[str, str]]:
     return folders
 
 
-def is_excluded(folder_display_name: str, raw_name: str, patterns: list[str]) -> bool:
-    """Check if a folder matches any user-supplied exclusion pattern."""
+def is_excluded(
+    folder_display_name: str,
+    delimiter: str,
+    patterns: list[str],
+) -> bool:
+    """Check if a folder or any of its parent folders matches an exclusion glob pattern."""
+    if not patterns:
+        return False
+
+    parts = folder_display_name.split(delimiter)
+    slash_prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    raw_prefixes = [delimiter.join(parts[:i]) for i in range(1, len(parts) + 1)] if delimiter != "/" else []
+
     for pat in patterns:
-        if fnmatch.fnmatch(folder_display_name, pat) or fnmatch.fnmatch(raw_name, pat):
+        clean_slash_pat = pat.rstrip("/")
+        if any(fnmatch.fnmatchcase(p, clean_slash_pat) for p in slash_prefixes):
             return True
+
+        if raw_prefixes:
+            clean_raw_pat = pat.rstrip(delimiter)
+            if any(fnmatch.fnmatchcase(p, clean_raw_pat) for p in raw_prefixes):
+                return True
+
     return False
 
 
@@ -231,7 +258,7 @@ def cmd_list(imap: imaplib.IMAP4_SSL, excludes: list[str]) -> None:
 
     folders = parse_folder_list(raw_folders)
     decoded_folders = sorted(
-        ((decode_mutf7(raw_name), raw_name) for _, raw_name in folders),
+        ((decode_mutf7(raw_name), raw_name, delimiter) for delimiter, raw_name in folders),
         key=lambda item: item[0].casefold(),
     )
 
@@ -239,8 +266,8 @@ def cmd_list(imap: imaplib.IMAP4_SSL, excludes: list[str]) -> None:
     logger.info("-" * 63)
 
     total = 0
-    for display_name, raw_name in decoded_folders:
-        if is_excluded(display_name, raw_name, excludes):
+    for display_name, raw_name, delimiter in decoded_folders:
+        if is_excluded(display_name, delimiter, excludes):
             logger.debug("Excluded folder: %s", display_name)
             continue
 
@@ -268,9 +295,11 @@ def cmd_backup(imap: imaplib.IMAP4_SSL, args: argparse.Namespace) -> None:
     header_parser = BytesHeaderParser()
     summary: list[tuple[str, int, int, int, int, int]] = []
 
+    # Pre-scan selectable folders to determine total remote message count
+    folder_plan: list[tuple[str, str, str, int]] = []
     for delimiter, raw_name in folders:
         display_name = decode_mutf7(raw_name)
-        if is_excluded(display_name, raw_name, args.exclude):
+        if is_excluded(display_name, delimiter, args.exclude):
             logger.info("Skipping excluded folder: %s", display_name)
             continue
 
@@ -279,102 +308,136 @@ def cmd_backup(imap: imaplib.IMAP4_SSL, args: argparse.Namespace) -> None:
             logger.warning("Skipping unselectable folder: %s", display_name)
             continue
 
-        server_count = int(count_data[0])
-        parts = [sanitize_component(p, max_len=60) for p in display_name.split(delimiter)]
-        folder_path = args.out.joinpath(*parts)
-        folder_path.mkdir(parents=True, exist_ok=True)
+        folder_plan.append((delimiter, raw_name, display_name, int(count_data[0])))
 
-        index_path = folder_path / INDEX_FILENAME
-        uid_index: dict[str, str] = {}
-        if index_path.is_file():
-            try:
-                uid_index = json.loads(index_path.read_text(encoding="utf-8"))
-            except json.JSONDecodeError:
-                logger.warning("Corrupted index in %s, rebuilding.", folder_path)
+    total_messages = sum(count for _, _, _, count in folder_plan)
 
-        uid_sizes = fetch_uid_sizes(imap) if server_count > 0 else {}
-        skipped = 0
-        renamed = 0
-        downloaded = 0
-
-        for uid, remote_size in uid_sizes.items():
-            existing_name = uid_index.get(uid)
-            if existing_name:
-                existing_file = folder_path / existing_name
-                if existing_file.is_file() and existing_file.stat().st_size == remote_size:
-                    if args.update_existing_filenames:
-                        with existing_file.open("rb") as fh:
-                            msg_headers = header_parser.parse(fh)
-                        base_name = build_base_filename(msg_headers, uid, args)
-                        new_path = resolve_unique_path(
-                            folder_path,
-                            base_name,
-                            ext=".eml",
-                            current_path=existing_file,
-                        )
-                        if new_path != existing_file:
-                            existing_file.rename(new_path)
-                            uid_index[uid] = new_path.name
-                            renamed += 1
-                            logger.debug(
-                                "Renamed UID %s: %s -> %s",
-                                uid,
-                                existing_file.name,
-                                new_path.name,
-                            )
-                        else:
-                            skipped += 1
-                    else:
-                        skipped += 1
-                        logger.debug(
-                            "Skipping UID %s (%s, %d bytes)",
-                            uid,
-                            existing_name,
-                            remote_size,
-                        )
-                    continue
-
-                logger.debug(
-                    "Size mismatch or missing file for UID %s (expected %d bytes). Re-downloading.",
-                    uid,
-                    remote_size,
-                )
-
-            res, msg_data = imap.uid("fetch", uid, "(RFC822)")
-            if res != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
-                logger.warning("Failed to fetch UID %s in '%s'", uid, display_name)
+    with logging_redirect_tqdm(), tqdm(total=total_messages, desc="Total", unit="mail", position=0) as total_pbar:
+        for delimiter, raw_name, display_name, server_count in folder_plan:
+            sel_status, _ = imap.select(f'"{raw_name}"', readonly=True)
+            if sel_status != "OK":
+                logger.warning("Skipping unselectable folder: %s", display_name)
                 continue
 
-            raw_email = msg_data[0][1]
-            msg = email.message_from_bytes(raw_email)
-            base_name = build_base_filename(msg, uid, args)
+            parts = [sanitize_component(p, max_len=60) for p in display_name.split(delimiter)]
+            folder_path = args.out.joinpath(*parts)
 
-            existing_path = (folder_path / existing_name) if existing_name else None
-            if existing_path and existing_path.is_file() and not args.update_existing_filenames:
-                target_file = existing_path
-            else:
-                target_file = resolve_unique_path(folder_path, base_name, ext=".eml", current_path=existing_path)
-                if existing_path and existing_path.is_file() and target_file != existing_path:
-                    existing_path.unlink()
+            if server_count == 0:
+                local_eml_count = (
+                    sum(1 for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml")
+                    if folder_path.is_dir()
+                    else 0
+                )
+                summary.append((display_name, 0, local_eml_count, 0, 0, 0))
+                logger.debug("Skipping empty folder: %s", display_name)
+                continue
 
-            target_file.write_bytes(raw_email)
-            uid_index[uid] = target_file.name
-            downloaded += 1
-            logger.debug("Saved UID %s -> %s (%d bytes)", uid, target_file.name, len(raw_email))
+            folder_path.mkdir(parents=True, exist_ok=True)
 
-        index_path.write_text(json.dumps(uid_index, indent=2, ensure_ascii=False), encoding="utf-8")
+            index_path = folder_path / INDEX_FILENAME
+            uid_index: dict[str, str] = {}
+            if index_path.is_file():
+                try:
+                    uid_index = json.loads(index_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    logger.warning("Corrupted index in %s, rebuilding.", folder_path)
 
-        local_eml_count = sum(1 for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml")
-        summary.append((display_name, server_count, local_eml_count, skipped, renamed, downloaded))
-        logger.info(
-            "Folder '%s': server=%d, local=%d (skipped=%d, renamed=%d, new=%d)",
-            display_name,
-            server_count,
-            local_eml_count,
-            skipped,
-            renamed,
-            downloaded,
-        )
+            uid_sizes = fetch_uid_sizes(imap) if server_count > 0 else {}
+            skipped = 0
+            renamed = 0
+            downloaded = 0
+
+            with tqdm(
+                total=len(uid_sizes),
+                desc=display_name[:30],
+                unit="mail",
+                position=1,
+                leave=False,
+            ) as folder_pbar:
+                for uid, remote_size in uid_sizes.items():
+                    try:
+                        existing_name = uid_index.get(uid)
+                        if existing_name:
+                            existing_file = folder_path / existing_name
+                            if existing_file.is_file() and existing_file.stat().st_size == remote_size:
+                                if args.update_existing_filenames:
+                                    with existing_file.open("rb") as fh:
+                                        msg_headers = header_parser.parse(fh)
+                                    base_name = build_base_filename(msg_headers, uid, args)
+                                    new_path = resolve_unique_path(
+                                        folder_path,
+                                        base_name,
+                                        ext=".eml",
+                                        current_path=existing_file,
+                                    )
+                                    if new_path != existing_file:
+                                        existing_file.rename(new_path)
+                                        uid_index[uid] = new_path.name
+                                        renamed += 1
+                                        logger.debug(
+                                            "Renamed UID %s: %s -> %s",
+                                            uid,
+                                            existing_file.name,
+                                            new_path.name,
+                                        )
+                                    else:
+                                        skipped += 1
+                                else:
+                                    skipped += 1
+                                    logger.debug(
+                                        "Skipping UID %s (%s, %d bytes)",
+                                        uid,
+                                        existing_name,
+                                        remote_size,
+                                    )
+                                continue
+
+                            logger.debug(
+                                "Size mismatch or missing file for UID %s (expected %d bytes). Re-downloading.",
+                                uid,
+                                remote_size,
+                            )
+
+                        res, msg_data = imap.uid("fetch", uid, "(RFC822)")
+                        if res != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                            logger.warning("Failed to fetch UID %s in '%s'", uid, display_name)
+                            continue
+
+                        raw_email = msg_data[0][1]
+                        msg = email.message_from_bytes(raw_email)
+                        base_name = build_base_filename(msg, uid, args)
+
+                        existing_path = (folder_path / existing_name) if existing_name else None
+                        if existing_path and existing_path.is_file() and not args.update_existing_filenames:
+                            target_file = existing_path
+                        else:
+                            target_file = resolve_unique_path(
+                                folder_path, base_name, ext=".eml", current_path=existing_path
+                            )
+                            if existing_path and existing_path.is_file() and target_file != existing_path:
+                                existing_path.unlink()
+
+                        target_file.write_bytes(raw_email)
+                        uid_index[uid] = target_file.name
+                        downloaded += 1
+                        logger.debug("Saved UID %s -> %s (%d bytes)", uid, target_file.name, len(raw_email))
+                    finally:
+                        folder_pbar.update(1)
+                        total_pbar.update(1)
+
+            index_path.write_text(json.dumps(uid_index, indent=2, ensure_ascii=False), encoding="utf-8")
+
+            local_eml_count = sum(1 for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml")
+            summary.append((display_name, server_count, local_eml_count, skipped, renamed, downloaded))
+            logger.info(
+                "Folder '%s': server=%d, local=%d (skipped=%d, renamed=%d, new=%d)",
+                display_name,
+                server_count,
+                local_eml_count,
+                skipped,
+                renamed,
+                downloaded,
+            )
 
     logger.info("")
     logger.info(
@@ -431,7 +494,11 @@ def _add_common_arguments(target: argparse.ArgumentParser, *, is_subparser: bool
         "--exclude",
         action="append",
         default=default([]),
-        help="Folder name or glob pattern to exclude (can be specified multiple times)",
+        help=(
+            "Folder glob pattern to exclude, including its subfolders "
+            "(e.g. 'Trash' excludes Trash and all subfolders; 'Trash/*' excludes only subfolders; "
+            "can be specified multiple times)"
+        ),
     )
     group.add_argument(
         "-v",
@@ -439,6 +506,11 @@ def _add_common_arguments(target: argparse.ArgumentParser, *, is_subparser: bool
         action="store_true",
         default=default(False),
         help="Enable debug logging",
+    )
+    group.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
     )
 
 
@@ -494,6 +566,7 @@ def main() -> None:
 
     log_format = "%(levelname)s: %(message)s" if args.verbose else "%(message)s"
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO, format=log_format)
+    logger.info("mailbox-backup %s", __version__)
 
     password = load_password(args)
 

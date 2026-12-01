@@ -3,11 +3,39 @@ name = "mailbox-backup"
 version = "0.1.0"
 description = "Create a local copy of your e-mail account via IMAP"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Robert Nitsch", email = "mail@robertnitsch.de" }
 ]
-requires-python = ">=3.15"
-dependencies = []
+requires-python = ">=3.12"
+keywords = [
+    "imap",
+    "email",
+    "backup",
+    "eml",
+    "archive",
+    "mailbox",
+    "cli",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "Intended Audience :: System Administrators",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
+    "Topic :: Communications :: Email",
+    "Topic :: System :: Archiving :: Backup",
+    "Topic :: Utilities",
+]
+dependencies = [
+    "tqdm>=4.70.1",
+]
 
 [project.scripts]
 mailbox-backup = "mailbox_backup:main"
