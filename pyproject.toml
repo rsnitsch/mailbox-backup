@@ -58,5 +58,9 @@ source = ["src"]
 show_missing = true
 #fail_under = 80
 
+[tool.pyrefly]
+preset = "strict"
+python-version = "3.12"
+
 [tool.ruff]
 line-length = 120
