@@ -719,7 +719,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main() -> None:
+def _run() -> None:
     parser = build_parser()
     args = parser.parse_args()
 
@@ -744,6 +744,13 @@ def main() -> None:
             cmd_list(session, args.exclude)
         elif args.command == "backup":
             cmd_backup(session, args)
+
+
+def main() -> None:
+    try:
+        _run()
+    except KeyboardInterrupt:
+        print("\nInterrupted by user.", file=sys.stderr)
 
 
 if __name__ == "__main__":
