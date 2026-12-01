@@ -24,6 +24,8 @@ remote folder hierarchy.
 - **Transparent Folder Exclusions:** Exclude folders using glob patterns.
 - **Progress & Verification:** Dual `tqdm` progress bars (total + current folder) and a final verification table
   comparing server counts against local `.eml` counts (`OK`, `LOCAL_EXTRA`, `MISMATCH`).
+- **Resilient & Crash-Safe:** Automatically reconnects with exponential backoff on transient IMAP/network errors,
+  fetches metadata in chunks to prevent server timeouts, and persists `.imap_index.json` even on interruption.
 
 ## Installation
 
@@ -95,27 +97,29 @@ uvx mailbox-backup backup \
 
 ## CLI Reference
 
-### Common Options (`list` & `backup`)
-
-| Option                    | Description                                  |
-| :------------------------ | :------------------------------------------- |
-| `--host HOST`             | IMAP server hostname (required)              |
-| `--port PORT`             | IMAP SSL port (default: `993`)               |
-| `--user USER`             | IMAP username / email address (required)     |
-| `--password PASSWORD`     | IMAP password                                |
-| `--password-file PATH`    | Path to a file containing the IMAP password  |
-| `-e`, `--exclude PATTERN` | Glob pattern to exclude folders (repeatable) |
-| `-v`, `--verbose`         | Enable debug logging                         |
+| Option                    | Description                                                  |
+| :------------------------ | :----------------------------------------------------------- |
+| `--host HOST`             | IMAP server hostname (required)                              |
+| `--port PORT`             | IMAP SSL port (default: `993`)                               |
+| `--user USER`             | IMAP username / email address (required)                     |
+| `--password PASSWORD`     | IMAP password                                                |
+| `--password-file PATH`    | Path to a file containing the IMAP password                  |
+| `-e`, `--exclude PATTERN` | Glob pattern to exclude folders (repeatable)                 |
+| `--timeout SECONDS`       | Socket timeout in seconds (default: `60.0`)                  |
+| `--retries N`             | Max reconnect retries on transient IMAP/network errors (`5`) |
+| `-v`, `--verbose`         | Enable debug logging                                         |
+| `--version`               | Show version and exit                                        |
 
 ### `backup` Options
 
-| Option                        | Default                       | Description                                                        |
-| :---------------------------- | :---------------------------- | :----------------------------------------------------------------- |
-| `--out PATH`                  | *(required)*                  | Local target directory for the backup                              |
-| `--format TEMPLATE`           | `{date}-{time}_{subject:.50}` | Filename template without `.eml` extension                         |
-| `--date-format FMT`           | `%Y%m%d`                      | `strftime` format for `{date}`                                     |
-| `--time-format FMT`           | `%H%M%S`                      | `strftime` format for `{time}`                                     |
-| `--update-existing-filenames` | `false`                       | Rename existing local `.eml` files to match the current `--format` |
+| Option                        | Default                                  | Description                                                        |
+| :---------------------------- | :--------------------------------------- | :----------------------------------------------------------------- |
+| `--out PATH`                  | *(required)*                             | Local target directory for the backup                              |
+| `--format TEMPLATE`           | `{date}-{time} {subject:.80} ({sender})` | Filename template without `.eml` extension                         |
+| `--date-format FMT`           | `%Y%m%d`                                 | `strftime` format for `{date}`                                     |
+| `--time-format FMT`           | `%H%M%S`                                 | `strftime` format for `{time}`                                     |
+| `--delay SECONDS`             | `0.0`                                    | Optional delay between email downloads to avoid rate limits        |
+| `--update-existing-filenames` | `false`                                  | Rename existing local `.eml` files to match the current `--format` |
 
 **Available `--format` placeholders:** `{date}`, `{time}`, `{sender}`, `{recipient}`, `{subject}`, `{uid}`\
 *(Use Python format specifiers like `{subject:.50}` to limit field length.)*
