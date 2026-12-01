@@ -31,7 +31,7 @@ try:
 except PackageNotFoundError:
     __version__ = "unknown"
 
-DEFAULT_FILENAME_TEMPLATE = "{date}-{time}_{subject:.80} ({sender})"
+DEFAULT_FILENAME_TEMPLATE = "{date}-{time} {subject:.80} ({sender})"
 DEFAULT_DATE_FORMAT = "%Y%m%d"
 DEFAULT_TIME_FORMAT = "%H%M%S"
 
