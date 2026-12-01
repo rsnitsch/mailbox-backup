@@ -12,6 +12,7 @@ import re
 import sys
 import time
 import unicodedata
+from datetime import datetime
 from email.header import decode_header
 from email.message import Message
 from email.parser import BytesHeaderParser
@@ -194,6 +195,29 @@ def extract_address(header_value: str | None) -> str:
     return addr if addr else (name or "unknown")
 
 
+def extract_message_datetime(msg: Message, uid: str) -> datetime | None:
+    """Extract timestamp from Date, Resent-Date, or the newest Received header."""
+    for header in ("Date", "Resent-Date"):
+        raw = msg.get(header)
+        if raw:
+            try:
+                return parsedate_to_datetime(raw)
+            except Exception:
+                logger.debug("Could not parse %s header for UID %s: %s", header, uid, raw)
+
+    # Fallback: parse timestamp after the last semicolon in Received headers (newest first)
+    for received in msg.get_all("Received", []):
+        if ";" not in received:
+            continue
+        date_part = received.rsplit(";", 1)[1].strip()
+        try:
+            return parsedate_to_datetime(date_part)
+        except Exception:
+            logger.debug("Could not parse Received date for UID %s: %s", uid, date_part)
+
+    return None
+
+
 def sanitize_component(name: str, max_len: int | None = None) -> str:
     """Sanitize a string so it is safe as a filename or directory name on Windows/Linux/macOS."""
     cleaned = unicodedata.normalize("NFC", name)
@@ -250,15 +274,12 @@ def resolve_unique_path(
 
 def build_base_filename(msg: Message, uid: str, args: argparse.Namespace) -> str:
     """Build sanitized base filename from email headers using CLI format options."""
-    date_str = "0000-00-00"
-    time_str = "0000"
-    if msg["Date"]:
-        try:
-            dt = parsedate_to_datetime(msg["Date"])
-            date_str = dt.strftime(args.date_format)
-            time_str = dt.strftime(args.time_format)
-        except Exception:
-            logger.debug("Could not parse Date header for UID %s: %s", uid, msg["Date"])
+    date_str = "00000000"
+    time_str = "000000"
+    dt = extract_message_datetime(msg, uid)
+    if dt is not None:
+        date_str = dt.strftime(args.date_format)
+        time_str = dt.strftime(args.time_format)
 
     fields = {
         "date": sanitize_component(date_str),
@@ -270,10 +291,15 @@ def build_base_filename(msg: Message, uid: str, args: argparse.Namespace) -> str
     }
 
     try:
-        return sanitize_component(args.format.format(**fields))
+        formatted = args.format.format(**fields)
     except KeyError as exc:
         logger.error("Invalid placeholder in --format: %s", exc)
         sys.exit(1)
+
+    sanitized_base_filename = sanitize_component(formatted)
+    if dt is None:
+        logger.warning("Could not determine date and time for UID %s (%s)", uid, sanitized_base_filename)
+    return sanitized_base_filename
 
 
 def parse_folder_list(raw_folders: list[bytes]) -> list[tuple[str, str]]:
