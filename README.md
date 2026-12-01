@@ -26,13 +26,15 @@ remote folder hierarchy.
 
 ## Installation
 
-Requires Python 3.12+ and [`uv`](https://github.com/astral-sh/uv):
+Requires Python 3.12+. The easiest way to run `mailbox-backup` without a manual installation is via `uvx` (included with
+[`uv`](https://github.com/astral-sh/uv)):
 
 ```bash
-git clone https://github.com/rsnitsch/mailbox-backup.git
-cd mailbox-backup
-uv sync
+uvx mailbox-backup --help
 ```
+
+Alternatively, you can use `pipx run mailbox-backup`, or install it permanently via `uv tool install mailbox-backup`,
+`pipx install mailbox-backup`, or `pip install mailbox-backup`.
 
 ## Usage
 
@@ -41,7 +43,7 @@ uv sync
 Inspect all available remote folders (sorted alphabetically) and their message counts before running a backup:
 
 ```bash
-uv run mailbox-backup list \
+uvx mailbox-backup list \
   --host imap.example.com \
   --user user@example.com \
   --password-file ./password.txt
@@ -50,7 +52,7 @@ uv run mailbox-backup list \
 ### Back up a mailbox
 
 ```bash
-uv run mailbox-backup backup \
+uvx mailbox-backup backup \
   --host imap.example.com \
   --user user@example.com \
   --password-file ./password.txt \
@@ -62,7 +64,7 @@ If neither `--password` nor `--password-file` is provided, the tool will securel
 ### Custom filename format & exclusions
 
 ```bash
-uv run mailbox-backup backup \
+uvx mailbox-backup backup \
   --host imap.example.com \
   --user user@example.com \
   --password-file ./password.txt \
@@ -81,7 +83,7 @@ If you change `--format`, `--date-format`, or `--time-format` after an initial b
 `--update-existing-filenames` to rename already downloaded `.eml` files locally without re-downloading them:
 
 ```bash
-uv run mailbox-backup backup \
+uvx mailbox-backup backup \
   --host imap.example.com \
   --user user@example.com \
   --password-file ./password.txt \
