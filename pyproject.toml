@@ -3,6 +3,8 @@ name = "mailbox-backup"
 version = "0.1.0"
 description = "Create a local copy of your e-mail account via IMAP"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     { name = "Robert Nitsch", email = "mail@robertnitsch.de" }
 ]
