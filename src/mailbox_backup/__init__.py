@@ -306,122 +306,121 @@ def cmd_backup(imap: imaplib.IMAP4_SSL, args: argparse.Namespace) -> None:
 
     total_messages = sum(count for _, _, _, count in folder_plan)
 
-    with logging_redirect_tqdm():
-        with tqdm(total=total_messages, desc="Total", unit="mail", position=0) as total_pbar:
-            for delimiter, raw_name, display_name, server_count in folder_plan:
-                sel_status, _ = imap.select(f'"{raw_name}"', readonly=True)
-                if sel_status != "OK":
-                    logger.warning("Skipping unselectable folder: %s", display_name)
-                    continue
+    with logging_redirect_tqdm(), tqdm(total=total_messages, desc="Total", unit="mail", position=0) as total_pbar:
+        for delimiter, raw_name, display_name, server_count in folder_plan:
+            sel_status, _ = imap.select(f'"{raw_name}"', readonly=True)
+            if sel_status != "OK":
+                logger.warning("Skipping unselectable folder: %s", display_name)
+                continue
 
-                parts = [sanitize_component(p, max_len=60) for p in display_name.split(delimiter)]
-                folder_path = args.out.joinpath(*parts)
-                folder_path.mkdir(parents=True, exist_ok=True)
+            parts = [sanitize_component(p, max_len=60) for p in display_name.split(delimiter)]
+            folder_path = args.out.joinpath(*parts)
+            folder_path.mkdir(parents=True, exist_ok=True)
 
-                index_path = folder_path / INDEX_FILENAME
-                uid_index: dict[str, str] = {}
-                if index_path.is_file():
+            index_path = folder_path / INDEX_FILENAME
+            uid_index: dict[str, str] = {}
+            if index_path.is_file():
+                try:
+                    uid_index = json.loads(index_path.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    logger.warning("Corrupted index in %s, rebuilding.", folder_path)
+
+            uid_sizes = fetch_uid_sizes(imap) if server_count > 0 else {}
+            skipped = 0
+            renamed = 0
+            downloaded = 0
+
+            with tqdm(
+                total=len(uid_sizes),
+                desc=display_name[:30],
+                unit="mail",
+                position=1,
+                leave=False,
+            ) as folder_pbar:
+                for uid, remote_size in uid_sizes.items():
                     try:
-                        uid_index = json.loads(index_path.read_text(encoding="utf-8"))
-                    except json.JSONDecodeError:
-                        logger.warning("Corrupted index in %s, rebuilding.", folder_path)
-
-                uid_sizes = fetch_uid_sizes(imap) if server_count > 0 else {}
-                skipped = 0
-                renamed = 0
-                downloaded = 0
-
-                with tqdm(
-                    total=len(uid_sizes),
-                    desc=display_name[:30],
-                    unit="mail",
-                    position=1,
-                    leave=False,
-                ) as folder_pbar:
-                    for uid, remote_size in uid_sizes.items():
-                        try:
-                            existing_name = uid_index.get(uid)
-                            if existing_name:
-                                existing_file = folder_path / existing_name
-                                if existing_file.is_file() and existing_file.stat().st_size == remote_size:
-                                    if args.update_existing_filenames:
-                                        with existing_file.open("rb") as fh:
-                                            msg_headers = header_parser.parse(fh)
-                                        base_name = build_base_filename(msg_headers, uid, args)
-                                        new_path = resolve_unique_path(
-                                            folder_path,
-                                            base_name,
-                                            ext=".eml",
-                                            current_path=existing_file,
+                        existing_name = uid_index.get(uid)
+                        if existing_name:
+                            existing_file = folder_path / existing_name
+                            if existing_file.is_file() and existing_file.stat().st_size == remote_size:
+                                if args.update_existing_filenames:
+                                    with existing_file.open("rb") as fh:
+                                        msg_headers = header_parser.parse(fh)
+                                    base_name = build_base_filename(msg_headers, uid, args)
+                                    new_path = resolve_unique_path(
+                                        folder_path,
+                                        base_name,
+                                        ext=".eml",
+                                        current_path=existing_file,
+                                    )
+                                    if new_path != existing_file:
+                                        existing_file.rename(new_path)
+                                        uid_index[uid] = new_path.name
+                                        renamed += 1
+                                        logger.debug(
+                                            "Renamed UID %s: %s -> %s",
+                                            uid,
+                                            existing_file.name,
+                                            new_path.name,
                                         )
-                                        if new_path != existing_file:
-                                            existing_file.rename(new_path)
-                                            uid_index[uid] = new_path.name
-                                            renamed += 1
-                                            logger.debug(
-                                                "Renamed UID %s: %s -> %s",
-                                                uid,
-                                                existing_file.name,
-                                                new_path.name,
-                                            )
-                                        else:
-                                            skipped += 1
                                     else:
                                         skipped += 1
-                                        logger.debug(
-                                            "Skipping UID %s (%s, %d bytes)",
-                                            uid,
-                                            existing_name,
-                                            remote_size,
-                                        )
-                                    continue
-
-                                logger.debug(
-                                    "Size mismatch or missing file for UID %s (expected %d bytes). Re-downloading.",
-                                    uid,
-                                    remote_size,
-                                )
-
-                            res, msg_data = imap.uid("fetch", uid, "(RFC822)")
-                            if res != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
-                                logger.warning("Failed to fetch UID %s in '%s'", uid, display_name)
+                                else:
+                                    skipped += 1
+                                    logger.debug(
+                                        "Skipping UID %s (%s, %d bytes)",
+                                        uid,
+                                        existing_name,
+                                        remote_size,
+                                    )
                                 continue
 
-                            raw_email = msg_data[0][1]
-                            msg = email.message_from_bytes(raw_email)
-                            base_name = build_base_filename(msg, uid, args)
+                            logger.debug(
+                                "Size mismatch or missing file for UID %s (expected %d bytes). Re-downloading.",
+                                uid,
+                                remote_size,
+                            )
 
-                            existing_path = (folder_path / existing_name) if existing_name else None
-                            if existing_path and existing_path.is_file() and not args.update_existing_filenames:
-                                target_file = existing_path
-                            else:
-                                target_file = resolve_unique_path(
-                                    folder_path, base_name, ext=".eml", current_path=existing_path
-                                )
-                                if existing_path and existing_path.is_file() and target_file != existing_path:
-                                    existing_path.unlink()
+                        res, msg_data = imap.uid("fetch", uid, "(RFC822)")
+                        if res != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                            logger.warning("Failed to fetch UID %s in '%s'", uid, display_name)
+                            continue
 
-                            target_file.write_bytes(raw_email)
-                            uid_index[uid] = target_file.name
-                            downloaded += 1
-                            logger.debug("Saved UID %s -> %s (%d bytes)", uid, target_file.name, len(raw_email))
-                        finally:
-                            folder_pbar.update(1)
-                            total_pbar.update(1)
+                        raw_email = msg_data[0][1]
+                        msg = email.message_from_bytes(raw_email)
+                        base_name = build_base_filename(msg, uid, args)
 
-                index_path.write_text(json.dumps(uid_index, indent=2, ensure_ascii=False), encoding="utf-8")
+                        existing_path = (folder_path / existing_name) if existing_name else None
+                        if existing_path and existing_path.is_file() and not args.update_existing_filenames:
+                            target_file = existing_path
+                        else:
+                            target_file = resolve_unique_path(
+                                folder_path, base_name, ext=".eml", current_path=existing_path
+                            )
+                            if existing_path and existing_path.is_file() and target_file != existing_path:
+                                existing_path.unlink()
 
-                local_eml_count = sum(1 for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml")
-                summary.append((display_name, server_count, local_eml_count, skipped, renamed, downloaded))
-                logger.info(
-                    "Folder '%s': server=%d, local=%d (skipped=%d, renamed=%d, new=%d)",
-                    display_name,
-                    server_count,
-                    local_eml_count,
-                    skipped,
-                    renamed,
-                    downloaded,
-                )
+                        target_file.write_bytes(raw_email)
+                        uid_index[uid] = target_file.name
+                        downloaded += 1
+                        logger.debug("Saved UID %s -> %s (%d bytes)", uid, target_file.name, len(raw_email))
+                    finally:
+                        folder_pbar.update(1)
+                        total_pbar.update(1)
+
+            index_path.write_text(json.dumps(uid_index, indent=2, ensure_ascii=False), encoding="utf-8")
+
+            local_eml_count = sum(1 for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml")
+            summary.append((display_name, server_count, local_eml_count, skipped, renamed, downloaded))
+            logger.info(
+                "Folder '%s': server=%d, local=%d (skipped=%d, renamed=%d, new=%d)",
+                display_name,
+                server_count,
+                local_eml_count,
+                skipped,
+                renamed,
+                downloaded,
+            )
 
     logger.info("")
     logger.info(
