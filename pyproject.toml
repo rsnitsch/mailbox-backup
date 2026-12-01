@@ -7,7 +7,9 @@ authors = [
     { name = "Robert Nitsch", email = "mail@robertnitsch.de" }
 ]
 requires-python = ">=3.15"
-dependencies = []
+dependencies = [
+    "tqdm>=4.70.1",
+]
 
 [project.scripts]
 mailbox-backup = "mailbox_backup:main"
