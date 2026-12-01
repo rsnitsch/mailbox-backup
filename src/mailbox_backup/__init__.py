@@ -183,11 +183,29 @@ def parse_folder_list(raw_folders: list[bytes]) -> list[tuple[str, str]]:
     return folders
 
 
-def is_excluded(folder_display_name: str, raw_name: str, patterns: list[str]) -> bool:
-    """Check if a folder matches any user-supplied exclusion pattern."""
+def is_excluded(
+    folder_display_name: str,
+    delimiter: str,
+    patterns: list[str],
+) -> bool:
+    """Check if a folder or any of its parent folders matches an exclusion glob pattern."""
+    if not patterns:
+        return False
+
+    parts = folder_display_name.split(delimiter)
+    slash_prefixes = ["/".join(parts[:i]) for i in range(1, len(parts) + 1)]
+    raw_prefixes = [delimiter.join(parts[:i]) for i in range(1, len(parts) + 1)] if delimiter != "/" else []
+
     for pat in patterns:
-        if fnmatch.fnmatch(folder_display_name, pat) or fnmatch.fnmatch(raw_name, pat):
+        clean_slash_pat = pat.rstrip("/")
+        if any(fnmatch.fnmatchcase(p, clean_slash_pat) for p in slash_prefixes):
             return True
+
+        if raw_prefixes:
+            clean_raw_pat = pat.rstrip(delimiter)
+            if any(fnmatch.fnmatchcase(p, clean_raw_pat) for p in raw_prefixes):
+                return True
+
     return False
 
 
@@ -234,7 +252,7 @@ def cmd_list(imap: imaplib.IMAP4_SSL, excludes: list[str]) -> None:
 
     folders = parse_folder_list(raw_folders)
     decoded_folders = sorted(
-        ((decode_mutf7(raw_name), raw_name) for _, raw_name in folders),
+        ((decode_mutf7(raw_name), raw_name, delimiter) for delimiter, raw_name in folders),
         key=lambda item: item[0].casefold(),
     )
 
@@ -242,8 +260,8 @@ def cmd_list(imap: imaplib.IMAP4_SSL, excludes: list[str]) -> None:
     logger.info("-" * 63)
 
     total = 0
-    for display_name, raw_name in decoded_folders:
-        if is_excluded(display_name, raw_name, excludes):
+    for display_name, raw_name, delimiter in decoded_folders:
+        if is_excluded(display_name, delimiter, excludes):
             logger.debug("Excluded folder: %s", display_name)
             continue
 
@@ -275,7 +293,7 @@ def cmd_backup(imap: imaplib.IMAP4_SSL, args: argparse.Namespace) -> None:
     folder_plan: list[tuple[str, str, str, int]] = []
     for delimiter, raw_name in folders:
         display_name = decode_mutf7(raw_name)
-        if is_excluded(display_name, raw_name, args.exclude):
+        if is_excluded(display_name, delimiter, args.exclude):
             logger.info("Skipping excluded folder: %s", display_name)
             continue
 
@@ -460,7 +478,11 @@ def _add_common_arguments(target: argparse.ArgumentParser, *, is_subparser: bool
         "--exclude",
         action="append",
         default=default([]),
-        help="Folder name or glob pattern to exclude (can be specified multiple times)",
+        help=(
+            "Folder glob pattern to exclude, including its subfolders "
+            "(e.g. 'Trash' excludes Trash and all subfolders; 'Trash/*' excludes only subfolders; "
+            "can be specified multiple times)"
+        ),
     )
     group.add_argument(
         "-v",
