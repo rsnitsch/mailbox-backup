@@ -10,6 +10,7 @@ import logging
 import os
 import re
 import sys
+import unicodedata
 from email.header import decode_header
 from email.message import Message
 from email.parser import BytesHeaderParser
@@ -98,7 +99,15 @@ def extract_address(header_value: str | None) -> str:
 
 def sanitize_component(name: str, max_len: int | None = None) -> str:
     """Sanitize a string so it is safe as a filename or directory name on Windows/Linux/macOS."""
-    cleaned = re.sub(r'[\\/*?:"<>|\x00-\x1f]+', "_", name)
+    # Normalize Unicode, drop invisible format/surrogate/unassigned chars (e.g. BOM \uFEFF, ZWSP),
+    # and convert control chars (Cc) to spaces
+    cleaned = unicodedata.normalize("NFC", name)
+    cleaned = "".join(
+        " " if unicodedata.category(ch) == "Cc" else ch
+        for ch in cleaned
+        if unicodedata.category(ch) not in {"Cf", "Cs", "Co", "Cn"}
+    )
+    cleaned = re.sub(r'[\\/*?:"<>|]+', "_", cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .")
     if max_len is not None and len(cleaned) > max_len:
         cleaned = cleaned[:max_len].strip(" .")
