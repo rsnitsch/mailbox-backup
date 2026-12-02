@@ -61,6 +61,29 @@ WINDOWS_RESERVED_NAMES = {
 RETRIABLE_ERRORS = (imaplib.IMAP4.abort, OSError, TimeoutError, ConnectionError)
 T = TypeVar("T")
 
+UNICODE_PUNCTUATION_MAP = str.maketrans(
+    {
+        "\u2010": "-",  # hyphen
+        "\u2011": "-",  # non-breaking hyphen
+        "\u2012": "-",  # figure dash
+        "\u2013": "-",  # en dash (–)
+        "\u2014": "-",  # em dash (—)
+        "\u2015": "-",  # horizontal bar (―)
+        "\u2212": "-",  # minus sign (−)
+        "\u2018": "'",  # left single quotation mark (‘)
+        "\u2019": "'",  # right single quotation mark (’)
+        "\u201a": "'",  # single low-9 quotation mark (‚)
+        "\u2039": "'",  # single left-pointing angle quotation mark (‹)
+        "\u203a": "'",  # single right-pointing angle quotation mark (›)
+        "\u201c": "'",  # left double quotation mark (“)
+        "\u201d": "'",  # right double quotation mark (”)
+        "\u201e": "'",  # double low-9 quotation mark („)
+        "\u00ab": "'",  # left-pointing double angle quotation mark («)
+        "\u00bb": "'",  # right-pointing double angle quotation mark (»)
+        "\u2026": "...",  # horizontal ellipsis (…)
+    }
+)
+
 
 class ImapSession:
     """Managed IMAP4_SSL connection with automatic reconnect and exponential backoff."""
@@ -259,7 +282,7 @@ def extract_message_datetime(msg: Message, uid: str) -> datetime | None:
 
 def sanitize_component(name: str, max_len: int | None = None) -> str:
     """Sanitize a string so it is safe as a filename or directory name on Windows/Linux/macOS."""
-    cleaned = unicodedata.normalize("NFC", name)
+    cleaned = unicodedata.normalize("NFC", name).translate(UNICODE_PUNCTUATION_MAP)
     cleaned = "".join(
         " " if unicodedata.category(ch) == "Cc" else ch
         for ch in cleaned
