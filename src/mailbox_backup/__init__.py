@@ -719,10 +719,11 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
                                 target_file = resolve_unique_path(
                                     folder_path, base_name, ext=".eml", current_path=existing_path
                                 )
-                                if existing_path and existing_path.is_file() and target_file != existing_path:
-                                    existing_path.unlink()
 
                             atomic_write_bytes(target_file, raw_email)
+                            if existing_path and existing_path.is_file() and target_file != existing_path:
+                                existing_path.unlink()
+
                             uid_index[uid] = target_file.name
                             downloaded += 1
                             logger.debug("Saved UID %s -> %s (%d bytes)", uid, target_file.name, len(raw_email))
