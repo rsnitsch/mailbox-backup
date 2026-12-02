@@ -41,11 +41,11 @@ dependencies = [
 [dependency-groups]
 dev = [
     "ast-grep-cli>=0.51.3",
-    "pyrefly>=1.5.1",
+    "pyrefly>=1.5.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
-    "types-tqdm>=4.70.0.20261201",
+    "types-tqdm>=4.70.0.20261122",
 ]
 
 [project.scripts]
@@ -81,3 +81,8 @@ extend-select = ["S"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**/*.py" = ["S101"]
+
+[tool.uv]
+exclude-newer = "3d"
+no-build = true
+prerelease = "disallow"
