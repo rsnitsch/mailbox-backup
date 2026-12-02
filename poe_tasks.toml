@@ -6,6 +6,9 @@ sequence = [
 ignore_fail = "return_non_zero"
 help = "Run pyrefly and ruff checks"
 
+[tool.poe.tasks.mdformat]
+cmd = "uvx --with mdformat-gfm --with mdformat-dollarmath mdformat --wrap 120 README.md"
+
 [tool.poe.tasks.release-start]
 sequence = [
     {ref = "lint"},
