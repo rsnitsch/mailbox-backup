@@ -10,6 +10,34 @@ import pytest
 import mailbox_backup as mb
 
 
+def test_atomic_write_bytes_creates_overwrites_and_cleans_up(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "mail.eml"
+
+    # Initial write
+    mb.atomic_write_bytes(target, b"first version")
+    assert target.read_bytes() == b"first version"
+    assert list(tmp_path.glob(".tmp-*.part")) == []
+
+    # Atomic overwrite
+    mb.atomic_write_bytes(target, b"second version")
+    assert target.read_bytes() == b"second version"
+    assert list(tmp_path.glob(".tmp-*.part")) == []
+
+    # Cleanup on failure leaves original file intact and removes temp file
+    def fail_replace(src: object, dst: object) -> None:
+        raise OSError("Simulated replace failure")
+
+    monkeypatch.setattr(mb.os, "replace", fail_replace)
+    with pytest.raises(OSError, match="Simulated replace failure"):
+        mb.atomic_write_bytes(target, b"corrupted write")
+
+    assert target.read_bytes() == b"second version"
+    assert list(tmp_path.glob(".tmp-*.part")) == []
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [

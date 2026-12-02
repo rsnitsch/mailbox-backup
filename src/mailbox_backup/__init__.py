@@ -17,9 +17,11 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
 import unicodedata
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime
 from email.header import decode_header
 from email.message import Message
@@ -471,6 +473,29 @@ def load_password(args: argparse.Namespace) -> str:
     return getpass.getpass(f"IMAP password for {args.user}: ")
 
 
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write bytes to path atomically via a temporary file in the same directory."""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=".tmp-",
+            suffix=".part",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink()
+
+
 def load_folder_index(index_path: Path) -> tuple[str | None, dict[str, str]]:
     """Load folder UID index, supporting both current (v2) and legacy flat (v1) formats."""
     if not index_path.is_file():
@@ -510,7 +535,7 @@ def save_folder_index(index_path: Path, uidvalidity: str | None, uid_index: dict
         "uidvalidity": uidvalidity,
         "uids": uid_index,
     }
-    index_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+    atomic_write_bytes(index_path, json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8"))
 
 
 def cmd_list(session: ImapSession, excludes: list[str], includes: list[str] | None = None) -> None:
@@ -697,7 +722,7 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
                                 if existing_path and existing_path.is_file() and target_file != existing_path:
                                     existing_path.unlink()
 
-                            target_file.write_bytes(raw_email)
+                            atomic_write_bytes(target_file, raw_email)
                             uid_index[uid] = target_file.name
                             downloaded += 1
                             logger.debug("Saved UID %s -> %s (%d bytes)", uid, target_file.name, len(raw_email))
