@@ -233,3 +233,56 @@ def test_main_smoke_uidvalidity_change_resets_index_without_overwriting(
     index_data = json.loads((inbox_dir / mb.INDEX_FILENAME).read_text(encoding="utf-8"))
     assert index_data["uidvalidity"] == "200"
     assert set(index_data["uids"].keys()) == {"10"}
+
+
+def test_main_smoke_diff_reports_local_extra_untracked_and_remote_only(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    make_email: Callable[..., bytes],
+    make_fake_imap: Any,
+) -> None:
+    msg_synced = make_email(subject="Synced Mail", date="Mon, 21 Apr 2025 11:01:15 +0200")
+    msg_deleted = make_email(subject="Deleted On Server", date="Tue, 22 Apr 2025 09:00:00 +0000")
+    msg_new_remote = make_email(subject="New On Server", date="Wed, 23 Apr 2025 10:00:00 +0000")
+
+    out_dir = tmp_path / "backup"
+    common_args = [
+        "--host",
+        "imap.example.com",
+        "--user",
+        "user@example.com",
+        "--password",
+        "secret",
+        "--out",
+        str(out_dir),
+        "-i",
+        "INBOX",
+    ]
+
+    # 1. Initial backup with UID 10 and 11
+    fake1 = make_fake_imap({"INBOX": {"10": msg_synced, "11": msg_deleted}, "Sent": {"1": msg_synced}})
+    monkeypatch.setattr(mb.imaplib, "IMAP4_SSL", fake1)
+    monkeypatch.setattr(sys, "argv", ["mailbox-backup", "backup", *common_args])
+    mb.main()
+
+    assert not (out_dir / "Sent").exists()
+
+    # Add an untracked local .eml file
+    (out_dir / "INBOX" / "manual_extra.eml").write_bytes(b"Subject: Manual\r\n\r\nHi")
+
+    # 2. Remote state changes: UID 11 deleted, UID 12 added
+    fake2 = make_fake_imap({"INBOX": {"10": msg_synced, "12": msg_new_remote}, "Sent": {"1": msg_synced}})
+    monkeypatch.setattr(mb.imaplib, "IMAP4_SSL", fake2)
+    monkeypatch.setattr(sys, "argv", ["mailbox-backup", "diff", *common_args])
+
+    with caplog.at_level(logging.INFO):
+        mb.main()
+
+    assert "[LOCAL_EXTRA]" in caplog.text
+    assert "Deleted On Server" in caplog.text
+    assert "[UNTRACKED]" in caplog.text
+    assert "manual_extra.eml" in caplog.text
+    assert "[REMOTE_ONLY]" in caplog.text
+    assert "UID 12" in caplog.text
+    assert "local_extra=1, untracked=1, remote_only=1, size_mismatch=0" in caplog.text
