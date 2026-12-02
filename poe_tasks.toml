@@ -1,7 +1,8 @@
 [tool.poe.tasks.lint]
 sequence = [
     {"cmd" = "pyrefly check"},
-    {"cmd" = "ruff check"}
+    {"cmd" = "ruff check"},
+    {"cmd" = "ast-grep scan --rule rules/imap-ssl-context.yml src/"}
 ]
 ignore_fail = "return_non_zero"
 help = "Run pyrefly and ruff checks"

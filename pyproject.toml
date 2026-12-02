@@ -40,6 +40,7 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "ast-grep-cli>=0.51.3",
     "pyrefly>=1.5.1",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
