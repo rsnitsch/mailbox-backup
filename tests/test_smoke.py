@@ -116,7 +116,10 @@ def test_main_smoke_backup_incremental_and_rename(
     assert fake.rfc822_fetch_count == 2
 
     index_data = json.loads((inbox_dir / mb.INDEX_FILENAME).read_text(encoding="utf-8"))
-    assert set(index_data.keys()) == {"10", "11"}
+    assert index_data["schema_version"] == mb.INDEX_SCHEMA_VERSION
+    assert index_data["mailbox_backup_version"] == mb.__version__
+    assert index_data["uidvalidity"] == "100"
+    assert set(index_data["uids"].keys()) == {"10", "11"}
 
     # 2. Second run must skip both messages without fetching RFC822 again
     monkeypatch.setattr(sys, "argv", base_argv)
@@ -135,3 +138,98 @@ def test_main_smoke_backup_incremental_and_rename(
         "20250421_10.eml",
         "20250422_11.eml",
     ]
+
+
+def test_main_smoke_migrates_legacy_v1_index(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    make_email: Callable[..., bytes],
+    make_fake_imap: Any,
+) -> None:
+    msg1 = make_email(subject="Existing Mail", date="Mon, 21 Apr 2025 11:01:15 +0200")
+    fake = make_fake_imap({"INBOX": {"10": msg1}}, uidvalidity={"INBOX": "555"})
+    monkeypatch.setattr(mb.imaplib, "IMAP4_SSL", fake)
+
+    out_dir = tmp_path / "backup"
+    inbox_dir = out_dir / "INBOX"
+    inbox_dir.mkdir(parents=True)
+
+    # Pre-populate a legacy v1 flat index and matching .eml file
+    existing_file = inbox_dir / "legacy.eml"
+    existing_file.write_bytes(msg1)
+    (inbox_dir / mb.INDEX_FILENAME).write_text(json.dumps({"10": "legacy.eml"}), encoding="utf-8")
+
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "mailbox-backup",
+            "backup",
+            "--host",
+            "imap.example.com",
+            "--user",
+            "user@example.com",
+            "--password",
+            "secret",
+            "--out",
+            str(out_dir),
+        ],
+    )
+    mb.main()
+
+    # Must skip re-downloading and upgrade the index to v2 with UIDVALIDITY
+    assert fake.rfc822_fetch_count == 0
+    index_data = json.loads((inbox_dir / mb.INDEX_FILENAME).read_text(encoding="utf-8"))
+    assert index_data["schema_version"] == mb.INDEX_SCHEMA_VERSION
+    assert index_data["uidvalidity"] == "555"
+    assert index_data["uids"] == {"10": "legacy.eml"}
+
+
+def test_main_smoke_uidvalidity_change_resets_index_without_overwriting(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    make_email: Callable[..., bytes],
+    make_fake_imap: Any,
+) -> None:
+    old_msg = make_email(subject="Same Subject", date="Mon, 21 Apr 2025 11:01:15 +0200", body="Old body")
+    new_msg = make_email(subject="Same Subject", date="Mon, 21 Apr 2025 11:01:15 +0200", body="New body after rebuild")
+
+    out_dir = tmp_path / "backup"
+    argv = [
+        "mailbox-backup",
+        "backup",
+        "--host",
+        "imap.example.com",
+        "--user",
+        "user@example.com",
+        "--password",
+        "secret",
+        "--out",
+        str(out_dir),
+    ]
+
+    # 1. Initial backup with UIDVALIDITY 100
+    fake1 = make_fake_imap({"INBOX": {"10": old_msg}}, uidvalidity={"INBOX": "100"})
+    monkeypatch.setattr(mb.imaplib, "IMAP4_SSL", fake1)
+    monkeypatch.setattr(sys, "argv", argv)
+    mb.main()
+
+    # 2. Server rebuilds folder: UID 10 is reused with a different message and UIDVALIDITY 200
+    fake2 = make_fake_imap({"INBOX": {"10": new_msg}}, uidvalidity={"INBOX": "200"})
+    monkeypatch.setattr(mb.imaplib, "IMAP4_SSL", fake2)
+    with caplog.at_level(logging.WARNING):
+        mb.main()
+
+    assert "UIDVALIDITY changed" in caplog.text
+    inbox_dir = out_dir / "INBOX"
+    eml_files = sorted(inbox_dir.glob("*.eml"))
+
+    # Both the old and the new .eml must be preserved (no overwrite)
+    assert len(eml_files) == 2
+    contents = {p.read_bytes() for p in eml_files}
+    assert contents == {old_msg, new_msg}
+
+    index_data = json.loads((inbox_dir / mb.INDEX_FILENAME).read_text(encoding="utf-8"))
+    assert index_data["uidvalidity"] == "200"
+    assert set(index_data["uids"].keys()) == {"10"}

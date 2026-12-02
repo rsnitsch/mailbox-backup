@@ -45,6 +45,7 @@ DEFAULT_DATE_FORMAT = "%Y%m%d"
 DEFAULT_TIME_FORMAT = "%H%M%S"
 
 INDEX_FILENAME = ".imap_index.json"
+INDEX_SCHEMA_VERSION = 2
 UID_FETCH_CHUNK_SIZE = 500
 MAX_FILENAME_BYTES = 255
 WINDOWS_MAX_PATH = 255
@@ -82,6 +83,15 @@ class ImapSession:
         self.max_retries = max_retries
         self.conn: imaplib.IMAP4_SSL | None = None
         self.current_folder: str | None = None
+        self.current_uidvalidity: str | None = None
+
+    @staticmethod
+    def _extract_uidvalidity(conn: imaplib.IMAP4_SSL) -> str | None:
+        """Read UIDVALIDITY from the last SELECT response without an extra roundtrip."""
+        _, uv_data = conn.response("UIDVALIDITY")
+        if uv_data and isinstance(uv_data[0], bytes):
+            return uv_data[0].decode("ascii", errors="replace").strip() or None
+        return None
 
     def __enter__(self) -> Self:
         self.connect()
@@ -104,7 +114,8 @@ class ImapSession:
             status, _ = self.conn.select(f'"{self.current_folder}"', readonly=True)
             if status != "OK":
                 raise imaplib.IMAP4.abort(f"Failed to re-select folder: {self.current_folder}")
-            logger.debug("Re-selected folder: %s", self.current_folder)
+            self.current_uidvalidity = self._extract_uidvalidity(self.conn)
+            logger.debug("Re-selected folder: %s (UIDVALIDITY=%s)", self.current_folder, self.current_uidvalidity)
 
     def close(self) -> None:
         """Close the current connection without raising if the socket is already dead."""
@@ -145,9 +156,12 @@ class ImapSession:
 
     def select(self, raw_folder: str) -> tuple[str, list[Any]]:
         self.current_folder = None
+        self.current_uidvalidity = None
         result = self._run_with_retry(f"SELECT {raw_folder}", lambda c: c.select(f'"{raw_folder}"', readonly=True))
         if result[0] == "OK":
+            assert self.conn is not None
             self.current_folder = raw_folder
+            self.current_uidvalidity = self._extract_uidvalidity(self.conn)
         return result
 
     def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
@@ -413,6 +427,48 @@ def load_password(args: argparse.Namespace) -> str:
     return getpass.getpass(f"IMAP password for {args.user}: ")
 
 
+def load_folder_index(index_path: Path) -> tuple[str | None, dict[str, str]]:
+    """Load folder UID index, supporting both current (v2) and legacy flat (v1) formats."""
+    if not index_path.is_file():
+        return None, {}
+
+    try:
+        raw_data: Any = json.loads(index_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        logger.warning("Corrupted index in %s, rebuilding.", index_path.parent)
+        return None, {}
+
+    if not isinstance(raw_data, dict):
+        logger.warning("Invalid index format in %s, rebuilding.", index_path.parent)
+        return None, {}
+
+    # Current v2 format: {"schema_version": 2, "mailbox_backup_version": ..., "uidvalidity": ..., "uids": {...}}
+    if "uids" in raw_data and isinstance(raw_data["uids"], dict):
+        raw_uv = raw_data.get("uidvalidity")
+        uidvalidity = str(raw_uv) if raw_uv is not None else None
+        uids = {str(k): str(v) for k, v in raw_data["uids"].items()}
+        return uidvalidity, uids
+
+    # Legacy v1 format: flat {"<uid>": "<filename>"} mapping
+    if all(isinstance(k, str) and isinstance(v, str) for k, v in raw_data.items()):
+        logger.debug("Migrating legacy v1 index in %s", index_path.parent)
+        return None, dict(raw_data)
+
+    logger.warning("Unrecognized index structure in %s, rebuilding.", index_path.parent)
+    return None, {}
+
+
+def save_folder_index(index_path: Path, uidvalidity: str | None, uid_index: dict[str, str]) -> None:
+    """Persist folder UID index in v2 format."""
+    payload = {
+        "schema_version": INDEX_SCHEMA_VERSION,
+        "mailbox_backup_version": __version__,
+        "uidvalidity": uidvalidity,
+        "uids": uid_index,
+    }
+    index_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
 def cmd_list(session: ImapSession, excludes: list[str]) -> None:
     """List all remote folders alphabetically with their message counts."""
     status, raw_folders = session.list_folders()
@@ -503,12 +559,22 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
             folder_path.mkdir(parents=True, exist_ok=True)
 
             index_path = folder_path / INDEX_FILENAME
-            uid_index: dict[str, str] = {}
-            if index_path.is_file():
-                try:
-                    uid_index = json.loads(index_path.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    logger.warning("Corrupted index in %s, rebuilding.", folder_path)
+            remote_uidvalidity = session.current_uidvalidity
+            stored_uidvalidity, uid_index = load_folder_index(index_path)
+
+            if (
+                stored_uidvalidity is not None
+                and remote_uidvalidity is not None
+                and stored_uidvalidity != remote_uidvalidity
+            ):
+                logger.warning(
+                    "UIDVALIDITY changed for folder '%s' (%s -> %s). "
+                    "Resetting UID index to avoid overwriting existing files.",
+                    display_name,
+                    stored_uidvalidity,
+                    remote_uidvalidity,
+                )
+                uid_index: dict[str, str] = {}
 
             uid_sizes = fetch_uid_sizes(session)
             skipped = 0
@@ -598,7 +664,7 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
                             total_pbar.update(1)
             finally:
                 # Always persist index progress even on Ctrl+C or unrecoverable network error
-                index_path.write_text(json.dumps(uid_index, indent=2, ensure_ascii=False), encoding="utf-8")
+                save_folder_index(index_path, remote_uidvalidity, uid_index)
 
             local_eml_count = sum(1 for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml")
             summary.append((display_name, server_count, local_eml_count, skipped, renamed, downloaded))

@@ -37,10 +37,12 @@ class FakeIMAP4SSL:
         *,
         delimiter: str = "/",
         fail_next_uid: int = 0,
+        uidvalidity: dict[str, str] | None = None,
     ) -> None:
         self.folders = folders
         self.delimiter = delimiter
         self.fail_next_uid = fail_next_uid
+        self.uidvalidity = uidvalidity or {}
         self.selected: str | None = None
         self.logged_in = False
         self.logged_out = False
@@ -98,6 +100,12 @@ class FakeIMAP4SSL:
                 return ("OK", [(header, raw), b")"])
 
         return ("BAD", [b"Unsupported command"])
+
+    def response(self, code: str) -> tuple[str, list[bytes | None]]:
+        if code == "UIDVALIDITY" and self.selected is not None:
+            uv = self.uidvalidity.get(self.selected, "100")
+            return (code, [uv.encode("ascii")])
+        return (code, [None])
 
     def list(self) -> tuple[str, list[bytes]]:
         raw = [f'(\\HasNoChildren) "{self.delimiter}" "{name}"'.encode("ascii") for name in self.folders]
