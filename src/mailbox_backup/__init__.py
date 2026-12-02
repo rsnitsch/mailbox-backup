@@ -381,12 +381,12 @@ def parse_folder_list(raw_folders: list[bytes]) -> list[tuple[str, str]]:
     return folders
 
 
-def is_excluded(
+def _matches_folder_patterns(
     folder_display_name: str,
     delimiter: str,
     patterns: list[str],
 ) -> bool:
-    """Check if a folder or any of its parent folders matches an exclusion glob pattern."""
+    """Check if a folder or any of its parent folders matches any glob pattern."""
     if not patterns:
         return False
 
@@ -405,6 +405,27 @@ def is_excluded(
                 return True
 
     return False
+
+
+def is_excluded(
+    folder_display_name: str,
+    delimiter: str,
+    patterns: list[str],
+) -> bool:
+    """Check if a folder or any of its parent folders matches an exclusion glob pattern."""
+    return _matches_folder_patterns(folder_display_name, delimiter, patterns)
+
+
+def should_process_folder(
+    folder_display_name: str,
+    delimiter: str,
+    includes: list[str],
+    excludes: list[str],
+) -> bool:
+    """Return True if a folder passes both include and exclude glob filters."""
+    if includes and not _matches_folder_patterns(folder_display_name, delimiter, includes):
+        return False
+    return not _matches_folder_patterns(folder_display_name, delimiter, excludes)
 
 
 def fetch_uid_sizes(session: ImapSession, chunk_size: int = UID_FETCH_CHUNK_SIZE) -> dict[str, int]:
@@ -492,7 +513,7 @@ def save_folder_index(index_path: Path, uidvalidity: str | None, uid_index: dict
     index_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
-def cmd_list(session: ImapSession, excludes: list[str]) -> None:
+def cmd_list(session: ImapSession, excludes: list[str], includes: list[str] | None = None) -> None:
     """List all remote folders alphabetically with their message counts."""
     status, raw_folders = session.list_folders()
     if status != "OK" or not raw_folders:
@@ -509,9 +530,10 @@ def cmd_list(session: ImapSession, excludes: list[str]) -> None:
     logger.info("-" * 63)
 
     total = 0
+    include_patterns = includes or []
     for display_name, raw_name, delimiter in decoded_folders:
-        if is_excluded(display_name, delimiter, excludes):
-            logger.debug("Excluded folder: %s", display_name)
+        if not should_process_folder(display_name, delimiter, include_patterns, excludes):
+            logger.debug("Filtered out folder: %s", display_name)
             continue
 
         sel_status, count_data = session.select(raw_name)
@@ -546,8 +568,8 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
     # Pre-scan selectable folders to determine total remote message count
     folder_plan: list[tuple[str, str, str, int]] = []
     for display_name, raw_name, delimiter in decoded_folders:
-        if is_excluded(display_name, delimiter, args.exclude):
-            logger.info("Skipping excluded folder: %s", display_name)
+        if not should_process_folder(display_name, delimiter, args.include, args.exclude):
+            logger.info("Skipping filtered folder: %s", display_name)
             continue
 
         sel_status, count_data = session.select(raw_name)
@@ -752,6 +774,17 @@ def _add_common_arguments(target: argparse.ArgumentParser, *, is_subparser: bool
         help="Path to file containing IMAP password",
     )
     group.add_argument(
+        "-i",
+        "--include",
+        action="append",
+        default=default([]),
+        help=(
+            "Folder glob pattern to include, including its subfolders "
+            "(if specified, only matching folders are processed; can be combined with --exclude "
+            "and specified multiple times)"
+        ),
+    )
+    group.add_argument(
         "-e",
         "--exclude",
         action="append",
@@ -859,7 +892,7 @@ def _run() -> None:
         max_retries=args.retries,
     ) as session:
         if args.command == "list":
-            cmd_list(session, args.exclude)
+            cmd_list(session, args.exclude, args.include)
         elif args.command == "backup":
             cmd_backup(session, args)
 
