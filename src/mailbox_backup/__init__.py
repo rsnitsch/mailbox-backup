@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import sys
 import tempfile
 import time
@@ -110,6 +111,9 @@ class ImapSession:
         self.current_folder: str | None = None
         self.current_uidvalidity: str | None = None
 
+        self.ssl_context = ssl.create_default_context()
+        self.ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+
     @staticmethod
     def _extract_uidvalidity(conn: imaplib.IMAP4_SSL) -> str | None:
         """Read UIDVALIDITY from the last SELECT response without an extra roundtrip."""
@@ -130,7 +134,7 @@ class ImapSession:
     def connect(self) -> None:
         """Open a fresh SSL connection and authenticate."""
         self.close()
-        conn = imaplib.IMAP4_SSL(self.host, self.port, timeout=self.timeout)
+        conn = imaplib.IMAP4_SSL(self.host, self.port, timeout=self.timeout, ssl_context=self.ssl_context)
         conn.login(self.user, self.password)
         self.conn = conn
         logger.debug("Connected to %s:%d as %s", self.host, self.port, self.user)
