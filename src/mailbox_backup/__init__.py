@@ -17,9 +17,11 @@ import logging
 import os
 import re
 import sys
+import tempfile
 import time
 import unicodedata
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import datetime
 from email.header import decode_header
 from email.message import Message
@@ -45,6 +47,7 @@ DEFAULT_DATE_FORMAT = "%Y%m%d"
 DEFAULT_TIME_FORMAT = "%H%M%S"
 
 INDEX_FILENAME = ".imap_index.json"
+INDEX_SCHEMA_VERSION = 2
 UID_FETCH_CHUNK_SIZE = 500
 MAX_FILENAME_BYTES = 255
 WINDOWS_MAX_PATH = 255
@@ -59,6 +62,29 @@ WINDOWS_RESERVED_NAMES = {
 
 RETRIABLE_ERRORS = (imaplib.IMAP4.abort, OSError, TimeoutError, ConnectionError)
 T = TypeVar("T")
+
+UNICODE_PUNCTUATION_MAP = str.maketrans(
+    {
+        "\u2010": "-",  # hyphen
+        "\u2011": "-",  # non-breaking hyphen
+        "\u2012": "-",  # figure dash
+        "\u2013": "-",  # en dash (–)
+        "\u2014": "-",  # em dash (—)
+        "\u2015": "-",  # horizontal bar (―)
+        "\u2212": "-",  # minus sign (−)
+        "\u2018": "'",  # left single quotation mark (‘)
+        "\u2019": "'",  # right single quotation mark (’)
+        "\u201a": "'",  # single low-9 quotation mark (‚)
+        "\u2039": "'",  # single left-pointing angle quotation mark (‹)
+        "\u203a": "'",  # single right-pointing angle quotation mark (›)
+        "\u201c": "'",  # left double quotation mark (“)
+        "\u201d": "'",  # right double quotation mark (”)
+        "\u201e": "'",  # double low-9 quotation mark („)
+        "\u00ab": "'",  # left-pointing double angle quotation mark («)
+        "\u00bb": "'",  # right-pointing double angle quotation mark (»)
+        "\u2026": "...",  # horizontal ellipsis (…)
+    }
+)
 
 
 class ImapSession:
@@ -82,6 +108,15 @@ class ImapSession:
         self.max_retries = max_retries
         self.conn: imaplib.IMAP4_SSL | None = None
         self.current_folder: str | None = None
+        self.current_uidvalidity: str | None = None
+
+    @staticmethod
+    def _extract_uidvalidity(conn: imaplib.IMAP4_SSL) -> str | None:
+        """Read UIDVALIDITY from the last SELECT response without an extra roundtrip."""
+        _, uv_data = conn.response("UIDVALIDITY")
+        if uv_data and isinstance(uv_data[0], bytes):
+            return uv_data[0].decode("ascii", errors="replace").strip() or None
+        return None
 
     def __enter__(self) -> Self:
         self.connect()
@@ -104,14 +139,15 @@ class ImapSession:
             status, _ = self.conn.select(f'"{self.current_folder}"', readonly=True)
             if status != "OK":
                 raise imaplib.IMAP4.abort(f"Failed to re-select folder: {self.current_folder}")
-            logger.debug("Re-selected folder: %s", self.current_folder)
+            self.current_uidvalidity = self._extract_uidvalidity(self.conn)
+            logger.debug("Re-selected folder: %s (UIDVALIDITY=%s)", self.current_folder, self.current_uidvalidity)
 
     def close(self) -> None:
         """Close the current connection without raising if the socket is already dead."""
         if self.conn is not None:
             try:
                 self.conn.logout()
-            except Exception:
+            except (imaplib.IMAP4.error, OSError):
                 pass
             self.conn = None
 
@@ -145,9 +181,12 @@ class ImapSession:
 
     def select(self, raw_folder: str) -> tuple[str, list[Any]]:
         self.current_folder = None
+        self.current_uidvalidity = None
         result = self._run_with_retry(f"SELECT {raw_folder}", lambda c: c.select(f'"{raw_folder}"', readonly=True))
         if result[0] == "OK":
+            assert self.conn is not None
             self.current_folder = raw_folder
+            self.current_uidvalidity = self._extract_uidvalidity(self.conn)
         return result
 
     def uid(self, command: str, *args: Any) -> tuple[str, list[Any]]:
@@ -245,7 +284,7 @@ def extract_message_datetime(msg: Message, uid: str) -> datetime | None:
 
 def sanitize_component(name: str, max_len: int | None = None) -> str:
     """Sanitize a string so it is safe as a filename or directory name on Windows/Linux/macOS."""
-    cleaned = unicodedata.normalize("NFC", name)
+    cleaned = unicodedata.normalize("NFC", name).translate(UNICODE_PUNCTUATION_MAP)
     cleaned = "".join(
         " " if unicodedata.category(ch) == "Cc" else ch
         for ch in cleaned
@@ -344,12 +383,12 @@ def parse_folder_list(raw_folders: list[bytes]) -> list[tuple[str, str]]:
     return folders
 
 
-def is_excluded(
+def _matches_folder_patterns(
     folder_display_name: str,
     delimiter: str,
     patterns: list[str],
 ) -> bool:
-    """Check if a folder or any of its parent folders matches an exclusion glob pattern."""
+    """Check if a folder or any of its parent folders matches any glob pattern."""
     if not patterns:
         return False
 
@@ -368,6 +407,27 @@ def is_excluded(
                 return True
 
     return False
+
+
+def is_excluded(
+    folder_display_name: str,
+    delimiter: str,
+    patterns: list[str],
+) -> bool:
+    """Check if a folder or any of its parent folders matches an exclusion glob pattern."""
+    return _matches_folder_patterns(folder_display_name, delimiter, patterns)
+
+
+def should_process_folder(
+    folder_display_name: str,
+    delimiter: str,
+    includes: list[str],
+    excludes: list[str],
+) -> bool:
+    """Return True if a folder passes both include and exclude glob filters."""
+    if includes and not _matches_folder_patterns(folder_display_name, delimiter, includes):
+        return False
+    return not _matches_folder_patterns(folder_display_name, delimiter, excludes)
 
 
 def fetch_uid_sizes(session: ImapSession, chunk_size: int = UID_FETCH_CHUNK_SIZE) -> dict[str, int]:
@@ -413,7 +473,72 @@ def load_password(args: argparse.Namespace) -> str:
     return getpass.getpass(f"IMAP password for {args.user}: ")
 
 
-def cmd_list(session: ImapSession, excludes: list[str]) -> None:
+def atomic_write_bytes(path: Path, data: bytes) -> None:
+    """Write bytes to path atomically via a temporary file in the same directory."""
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=".tmp-",
+            suffix=".part",
+            delete=False,
+        ) as tmp_file:
+            tmp_path = Path(tmp_file.name)
+            tmp_file.write(data)
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink()
+
+
+def load_folder_index(index_path: Path) -> tuple[str | None, dict[str, str]]:
+    """Load folder UID index, supporting both current (v2) and legacy flat (v1) formats."""
+    if not index_path.is_file():
+        return None, {}
+
+    try:
+        raw_data: Any = json.loads(index_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        logger.warning("Corrupted index in %s, rebuilding.", index_path.parent)
+        return None, {}
+
+    if not isinstance(raw_data, dict):
+        logger.warning("Invalid index format in %s, rebuilding.", index_path.parent)
+        return None, {}
+
+    # Current v2 format: {"schema_version": 2, "mailbox_backup_version": ..., "uidvalidity": ..., "uids": {...}}
+    if "uids" in raw_data and isinstance(raw_data["uids"], dict):
+        raw_uv = raw_data.get("uidvalidity")
+        uidvalidity = str(raw_uv) if raw_uv is not None else None
+        uids = {str(k): str(v) for k, v in raw_data["uids"].items()}
+        return uidvalidity, uids
+
+    # Legacy v1 format: flat {"<uid>": "<filename>"} mapping
+    if all(isinstance(k, str) and isinstance(v, str) for k, v in raw_data.items()):
+        logger.debug("Migrating legacy v1 index in %s", index_path.parent)
+        return None, dict(raw_data)
+
+    logger.warning("Unrecognized index structure in %s, rebuilding.", index_path.parent)
+    return None, {}
+
+
+def save_folder_index(index_path: Path, uidvalidity: str | None, uid_index: dict[str, str]) -> None:
+    """Persist folder UID index in v2 format."""
+    payload = {
+        "schema_version": INDEX_SCHEMA_VERSION,
+        "mailbox_backup_version": __version__,
+        "uidvalidity": uidvalidity,
+        "uids": uid_index,
+    }
+    atomic_write_bytes(index_path, json.dumps(payload, indent=2, ensure_ascii=False).encode("utf-8"))
+
+
+def cmd_list(session: ImapSession, excludes: list[str], includes: list[str] | None = None) -> None:
     """List all remote folders alphabetically with their message counts."""
     status, raw_folders = session.list_folders()
     if status != "OK" or not raw_folders:
@@ -430,9 +555,10 @@ def cmd_list(session: ImapSession, excludes: list[str]) -> None:
     logger.info("-" * 63)
 
     total = 0
+    include_patterns = includes or []
     for display_name, raw_name, delimiter in decoded_folders:
-        if is_excluded(display_name, delimiter, excludes):
-            logger.debug("Excluded folder: %s", display_name)
+        if not should_process_folder(display_name, delimiter, include_patterns, excludes):
+            logger.debug("Filtered out folder: %s", display_name)
             continue
 
         sel_status, count_data = session.select(raw_name)
@@ -467,8 +593,8 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
     # Pre-scan selectable folders to determine total remote message count
     folder_plan: list[tuple[str, str, str, int]] = []
     for display_name, raw_name, delimiter in decoded_folders:
-        if is_excluded(display_name, delimiter, args.exclude):
-            logger.info("Skipping excluded folder: %s", display_name)
+        if not should_process_folder(display_name, delimiter, args.include, args.exclude):
+            logger.info("Skipping filtered folder: %s", display_name)
             continue
 
         sel_status, count_data = session.select(raw_name)
@@ -503,12 +629,22 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
             folder_path.mkdir(parents=True, exist_ok=True)
 
             index_path = folder_path / INDEX_FILENAME
-            uid_index: dict[str, str] = {}
-            if index_path.is_file():
-                try:
-                    uid_index = json.loads(index_path.read_text(encoding="utf-8"))
-                except json.JSONDecodeError:
-                    logger.warning("Corrupted index in %s, rebuilding.", folder_path)
+            remote_uidvalidity = session.current_uidvalidity
+            stored_uidvalidity, uid_index = load_folder_index(index_path)
+
+            if (
+                stored_uidvalidity is not None
+                and remote_uidvalidity is not None
+                and stored_uidvalidity != remote_uidvalidity
+            ):
+                logger.warning(
+                    "UIDVALIDITY changed for folder '%s' (%s -> %s). "
+                    "Resetting UID index to avoid overwriting existing files.",
+                    display_name,
+                    stored_uidvalidity,
+                    remote_uidvalidity,
+                )
+                uid_index: dict[str, str] = {}
 
             uid_sizes = fetch_uid_sizes(session)
             skipped = 0
@@ -586,7 +722,7 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
                                 if existing_path and existing_path.is_file() and target_file != existing_path:
                                     existing_path.unlink()
 
-                            target_file.write_bytes(raw_email)
+                            atomic_write_bytes(target_file, raw_email)
                             uid_index[uid] = target_file.name
                             downloaded += 1
                             logger.debug("Saved UID %s -> %s (%d bytes)", uid, target_file.name, len(raw_email))
@@ -598,7 +734,7 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
                             total_pbar.update(1)
             finally:
                 # Always persist index progress even on Ctrl+C or unrecoverable network error
-                index_path.write_text(json.dumps(uid_index, indent=2, ensure_ascii=False), encoding="utf-8")
+                save_folder_index(index_path, remote_uidvalidity, uid_index)
 
             local_eml_count = sum(1 for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml")
             summary.append((display_name, server_count, local_eml_count, skipped, renamed, downloaded))
@@ -661,6 +797,17 @@ def _add_common_arguments(target: argparse.ArgumentParser, *, is_subparser: bool
         type=Path,
         default=default(None),
         help="Path to file containing IMAP password",
+    )
+    group.add_argument(
+        "-i",
+        "--include",
+        action="append",
+        default=default([]),
+        help=(
+            "Folder glob pattern to include, including its subfolders "
+            "(if specified, only matching folders are processed; can be combined with --exclude "
+            "and specified multiple times)"
+        ),
     )
     group.add_argument(
         "-e",
@@ -745,7 +892,128 @@ def build_parser() -> argparse.ArgumentParser:
         help="Rename already downloaded .eml files locally if they do not match the current --format",
     )
 
+    p_diff = subparsers.add_parser("diff", help="Show differences between remote mailbox and local backup")
+    _add_common_arguments(p_diff, is_subparser=True)
+    p_diff.add_argument("--out", type=Path, required=True, help="Local backup directory to compare against")
+
     return parser
+
+
+def cmd_diff(session: ImapSession, args: argparse.Namespace) -> None:
+    """Show differences between remote IMAP folders and the local backup without modifying files."""
+    status, raw_folders = session.list_folders()
+    if status != "OK" or not raw_folders:
+        logger.error("Failed to retrieve folder list.")
+        return
+
+    folders = parse_folder_list(raw_folders)
+    decoded_folders = sorted(
+        ((decode_mutf7(raw_name), raw_name, delimiter) for delimiter, raw_name in folders),
+        key=lambda item: item[0].casefold(),
+    )
+
+    total_remote_only = 0
+    total_size_mismatch = 0
+    total_local_extra = 0
+    total_untracked = 0
+
+    for display_name, raw_name, delimiter in decoded_folders:
+        if not should_process_folder(display_name, delimiter, args.include, args.exclude):
+            logger.debug("Filtered out folder: %s", display_name)
+            continue
+
+        sel_status, count_data = session.select(raw_name)
+        if sel_status != "OK":
+            logger.warning("Skipping unselectable folder: %s", display_name)
+            continue
+
+        server_count = int(count_data[0])
+        parts = [sanitize_component(p, max_len=60) for p in display_name.split(delimiter)]
+        folder_path = args.out.joinpath(*parts)
+
+        uid_sizes = fetch_uid_sizes(session) if server_count > 0 else {}
+        remote_uidvalidity = session.current_uidvalidity
+        stored_uidvalidity, uid_index = load_folder_index(folder_path / INDEX_FILENAME)
+
+        uidvalidity_changed = (
+            stored_uidvalidity is not None
+            and remote_uidvalidity is not None
+            and stored_uidvalidity != remote_uidvalidity
+        )
+        if uidvalidity_changed:
+            logger.warning(
+                "UIDVALIDITY changed for folder '%s' (%s -> %s).",
+                display_name,
+                stored_uidvalidity,
+                remote_uidvalidity,
+            )
+
+        local_eml_files: set[str] = (
+            {f.name for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml"}
+            if folder_path.is_dir()
+            else set()
+        )
+
+        remote_only: list[tuple[str, int]] = []
+        size_mismatch: list[tuple[str, str, int, int]] = []
+        local_extra: list[tuple[str, str]] = []
+        referenced_files: set[str] = set()
+
+        effective_index: dict[str, str] = {} if uidvalidity_changed else uid_index
+
+        for uid, remote_size in uid_sizes.items():
+            existing_name = effective_index.get(uid)
+            if existing_name and existing_name in local_eml_files:
+                referenced_files.add(existing_name)
+                local_size = (folder_path / existing_name).stat().st_size
+                if local_size != remote_size:
+                    size_mismatch.append((uid, existing_name, local_size, remote_size))
+            else:
+                remote_only.append((uid, remote_size))
+
+        for uid, filename in effective_index.items():
+            if uid not in uid_sizes and filename in local_eml_files:
+                referenced_files.add(filename)
+                local_extra.append((uid, filename))
+
+        untracked = sorted(local_eml_files - referenced_files)
+
+        if not (remote_only or size_mismatch or local_extra or untracked):
+            logger.debug("Folder '%s': OK", display_name)
+            continue
+
+        total_remote_only += len(remote_only)
+        total_size_mismatch += len(size_mismatch)
+        total_local_extra += len(local_extra)
+        total_untracked += len(untracked)
+
+        logger.info("Folder: %s", display_name)
+        for uid, filename in local_extra:
+            logger.info("  [LOCAL_EXTRA]   UID %-8s %s", uid, filename)
+        for filename in untracked:
+            logger.info("  [UNTRACKED]     %s", filename)
+        for uid, remote_size in remote_only:
+            logger.info("  [REMOTE_ONLY]   UID %-8s (%d bytes)", uid, remote_size)
+        for uid, filename, local_size, remote_size in size_mismatch:
+            logger.info(
+                "  [SIZE_MISMATCH] UID %-8s %s (local=%d, server=%d)",
+                uid,
+                filename,
+                local_size,
+                remote_size,
+            )
+
+    if total_remote_only == 0 and total_size_mismatch == 0 and total_local_extra == 0 and total_untracked == 0:
+        logger.info("No differences found.")
+    else:
+        logger.info("")
+        logger.info(
+            "Diff summary: local_extra=%d, untracked=%d, remote_only=%d, size_mismatch=%d",
+            total_local_extra,
+            total_untracked,
+            total_remote_only,
+            total_size_mismatch,
+        )
 
 
 def _run() -> None:
@@ -770,9 +1038,11 @@ def _run() -> None:
         max_retries=args.retries,
     ) as session:
         if args.command == "list":
-            cmd_list(session, args.exclude)
+            cmd_list(session, args.exclude, args.include)
         elif args.command == "backup":
             cmd_backup(session, args)
+        elif args.command == "diff":
+            cmd_diff(session, args)
 
 
 def main() -> None:
