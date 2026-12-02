@@ -49,9 +49,17 @@ class FakeIMAP4SSL:
         self.rfc822_fetch_count = 0
         self.connect_count = 0
 
-    def __call__(self, host: str, port: int, timeout: float | None = None) -> "FakeIMAP4SSL":
+    def __call__(
+        self,
+        host: str,
+        port: int,
+        *,
+        ssl_context: Any = None,
+        timeout: float | None = None,
+    ) -> "FakeIMAP4SSL":
         self.connect_count += 1
         self.logged_out = False
+        self.ssl_context = ssl_context
         return self
 
     def login(self, user: str, password: str) -> tuple[str, list[bytes]]:

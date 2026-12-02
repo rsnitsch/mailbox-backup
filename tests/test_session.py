@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import ssl
 from collections.abc import Callable
 from typing import Any
 
@@ -26,3 +27,8 @@ def test_imap_session_reconnects_and_reselects_folder(
         assert set(uid_sizes.keys()) == {"1", "2"}
         assert fake.connect_count == 2
         assert session.current_folder == "INBOX"
+
+        assert fake.ssl_context is not None
+        assert fake.ssl_context.verify_mode == ssl.CERT_REQUIRED
+        assert fake.ssl_context.check_hostname is True
+        assert fake.ssl_context.minimum_version == ssl.TLSVersion.TLSv1_2

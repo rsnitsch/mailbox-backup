@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import re
+import ssl
 import sys
 import tempfile
 import time
@@ -110,6 +111,9 @@ class ImapSession:
         self.current_folder: str | None = None
         self.current_uidvalidity: str | None = None
 
+        self.ssl_context = ssl.create_default_context()
+        self.ssl_context.minimum_version = ssl.TLSVersion.TLSv1_2
+
     @staticmethod
     def _extract_uidvalidity(conn: imaplib.IMAP4_SSL) -> str | None:
         """Read UIDVALIDITY from the last SELECT response without an extra roundtrip."""
@@ -130,7 +134,7 @@ class ImapSession:
     def connect(self) -> None:
         """Open a fresh SSL connection and authenticate."""
         self.close()
-        conn = imaplib.IMAP4_SSL(self.host, self.port, timeout=self.timeout)
+        conn = imaplib.IMAP4_SSL(self.host, self.port, timeout=self.timeout, ssl_context=self.ssl_context)
         conn.login(self.user, self.password)
         self.conn = conn
         logger.debug("Connected to %s:%d as %s", self.host, self.port, self.user)
@@ -719,10 +723,11 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
                                 target_file = resolve_unique_path(
                                     folder_path, base_name, ext=".eml", current_path=existing_path
                                 )
-                                if existing_path and existing_path.is_file() and target_file != existing_path:
-                                    existing_path.unlink()
 
                             atomic_write_bytes(target_file, raw_email)
+                            if existing_path and existing_path.is_file() and target_file != existing_path:
+                                existing_path.unlink()
+
                             uid_index[uid] = target_file.name
                             downloaded += 1
                             logger.debug("Saved UID %s -> %s (%d bytes)", uid, target_file.name, len(raw_email))
@@ -771,6 +776,123 @@ def cmd_backup(session: ImapSession, args: argparse.Namespace) -> None:
             ren,
             dwn,
             status_str,
+        )
+
+
+def cmd_diff(session: ImapSession, args: argparse.Namespace) -> None:
+    """Show differences between remote IMAP folders and the local backup without modifying files."""
+    status, raw_folders = session.list_folders()
+    if status != "OK" or not raw_folders:
+        logger.error("Failed to retrieve folder list.")
+        return
+
+    folders = parse_folder_list(raw_folders)
+    decoded_folders = sorted(
+        ((decode_mutf7(raw_name), raw_name, delimiter) for delimiter, raw_name in folders),
+        key=lambda item: item[0].casefold(),
+    )
+
+    total_remote_only = 0
+    total_size_mismatch = 0
+    total_local_extra = 0
+    total_untracked = 0
+
+    for display_name, raw_name, delimiter in decoded_folders:
+        if not should_process_folder(display_name, delimiter, args.include, args.exclude):
+            logger.debug("Filtered out folder: %s", display_name)
+            continue
+
+        sel_status, count_data = session.select(raw_name)
+        if sel_status != "OK":
+            logger.warning("Skipping unselectable folder: %s", display_name)
+            continue
+
+        server_count = int(count_data[0])
+        parts = [sanitize_component(p, max_len=60) for p in display_name.split(delimiter)]
+        folder_path = args.out.joinpath(*parts)
+
+        uid_sizes = fetch_uid_sizes(session) if server_count > 0 else {}
+        remote_uidvalidity = session.current_uidvalidity
+        stored_uidvalidity, uid_index = load_folder_index(folder_path / INDEX_FILENAME)
+
+        uidvalidity_changed = (
+            stored_uidvalidity is not None
+            and remote_uidvalidity is not None
+            and stored_uidvalidity != remote_uidvalidity
+        )
+        if uidvalidity_changed:
+            logger.warning(
+                "UIDVALIDITY changed for folder '%s' (%s -> %s).",
+                display_name,
+                stored_uidvalidity,
+                remote_uidvalidity,
+            )
+
+        local_eml_files: set[str] = (
+            {f.name for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml"}
+            if folder_path.is_dir()
+            else set()
+        )
+
+        remote_only: list[tuple[str, int]] = []
+        size_mismatch: list[tuple[str, str, int, int]] = []
+        local_extra: list[tuple[str, str]] = []
+        referenced_files: set[str] = set()
+
+        effective_index: dict[str, str] = {} if uidvalidity_changed else uid_index
+
+        for uid, remote_size in uid_sizes.items():
+            existing_name = effective_index.get(uid)
+            if existing_name and existing_name in local_eml_files:
+                referenced_files.add(existing_name)
+                local_size = (folder_path / existing_name).stat().st_size
+                if local_size != remote_size:
+                    size_mismatch.append((uid, existing_name, local_size, remote_size))
+            else:
+                remote_only.append((uid, remote_size))
+
+        for uid, filename in effective_index.items():
+            if uid not in uid_sizes and filename in local_eml_files:
+                referenced_files.add(filename)
+                local_extra.append((uid, filename))
+
+        untracked = sorted(local_eml_files - referenced_files)
+
+        if not (remote_only or size_mismatch or local_extra or untracked):
+            logger.debug("Folder '%s': OK", display_name)
+            continue
+
+        total_remote_only += len(remote_only)
+        total_size_mismatch += len(size_mismatch)
+        total_local_extra += len(local_extra)
+        total_untracked += len(untracked)
+
+        logger.info("Folder: %s", display_name)
+        for uid, filename in local_extra:
+            logger.info("  [LOCAL_EXTRA]   UID %-8s %s", uid, filename)
+        for filename in untracked:
+            logger.info("  [UNTRACKED]     %s", filename)
+        for uid, remote_size in remote_only:
+            logger.info("  [REMOTE_ONLY]   UID %-8s (%d bytes)", uid, remote_size)
+        for uid, filename, local_size, remote_size in size_mismatch:
+            logger.info(
+                "  [SIZE_MISMATCH] UID %-8s %s (local=%d, server=%d)",
+                uid,
+                filename,
+                local_size,
+                remote_size,
+            )
+
+    if total_remote_only == 0 and total_size_mismatch == 0 and total_local_extra == 0 and total_untracked == 0:
+        logger.info("No differences found.")
+    else:
+        logger.info("")
+        logger.info(
+            "Diff summary: local_extra=%d, untracked=%d, remote_only=%d, size_mismatch=%d",
+            total_local_extra,
+            total_untracked,
+            total_remote_only,
+            total_size_mismatch,
         )
 
 
@@ -897,123 +1019,6 @@ def build_parser() -> argparse.ArgumentParser:
     p_diff.add_argument("--out", type=Path, required=True, help="Local backup directory to compare against")
 
     return parser
-
-
-def cmd_diff(session: ImapSession, args: argparse.Namespace) -> None:
-    """Show differences between remote IMAP folders and the local backup without modifying files."""
-    status, raw_folders = session.list_folders()
-    if status != "OK" or not raw_folders:
-        logger.error("Failed to retrieve folder list.")
-        return
-
-    folders = parse_folder_list(raw_folders)
-    decoded_folders = sorted(
-        ((decode_mutf7(raw_name), raw_name, delimiter) for delimiter, raw_name in folders),
-        key=lambda item: item[0].casefold(),
-    )
-
-    total_remote_only = 0
-    total_size_mismatch = 0
-    total_local_extra = 0
-    total_untracked = 0
-
-    for display_name, raw_name, delimiter in decoded_folders:
-        if not should_process_folder(display_name, delimiter, args.include, args.exclude):
-            logger.debug("Filtered out folder: %s", display_name)
-            continue
-
-        sel_status, count_data = session.select(raw_name)
-        if sel_status != "OK":
-            logger.warning("Skipping unselectable folder: %s", display_name)
-            continue
-
-        server_count = int(count_data[0])
-        parts = [sanitize_component(p, max_len=60) for p in display_name.split(delimiter)]
-        folder_path = args.out.joinpath(*parts)
-
-        uid_sizes = fetch_uid_sizes(session) if server_count > 0 else {}
-        remote_uidvalidity = session.current_uidvalidity
-        stored_uidvalidity, uid_index = load_folder_index(folder_path / INDEX_FILENAME)
-
-        uidvalidity_changed = (
-            stored_uidvalidity is not None
-            and remote_uidvalidity is not None
-            and stored_uidvalidity != remote_uidvalidity
-        )
-        if uidvalidity_changed:
-            logger.warning(
-                "UIDVALIDITY changed for folder '%s' (%s -> %s).",
-                display_name,
-                stored_uidvalidity,
-                remote_uidvalidity,
-            )
-
-        local_eml_files: set[str] = (
-            {f.name for f in folder_path.iterdir() if f.is_file() and f.suffix == ".eml"}
-            if folder_path.is_dir()
-            else set()
-        )
-
-        remote_only: list[tuple[str, int]] = []
-        size_mismatch: list[tuple[str, str, int, int]] = []
-        local_extra: list[tuple[str, str]] = []
-        referenced_files: set[str] = set()
-
-        effective_index: dict[str, str] = {} if uidvalidity_changed else uid_index
-
-        for uid, remote_size in uid_sizes.items():
-            existing_name = effective_index.get(uid)
-            if existing_name and existing_name in local_eml_files:
-                referenced_files.add(existing_name)
-                local_size = (folder_path / existing_name).stat().st_size
-                if local_size != remote_size:
-                    size_mismatch.append((uid, existing_name, local_size, remote_size))
-            else:
-                remote_only.append((uid, remote_size))
-
-        for uid, filename in effective_index.items():
-            if uid not in uid_sizes and filename in local_eml_files:
-                referenced_files.add(filename)
-                local_extra.append((uid, filename))
-
-        untracked = sorted(local_eml_files - referenced_files)
-
-        if not (remote_only or size_mismatch or local_extra or untracked):
-            logger.debug("Folder '%s': OK", display_name)
-            continue
-
-        total_remote_only += len(remote_only)
-        total_size_mismatch += len(size_mismatch)
-        total_local_extra += len(local_extra)
-        total_untracked += len(untracked)
-
-        logger.info("Folder: %s", display_name)
-        for uid, filename in local_extra:
-            logger.info("  [LOCAL_EXTRA]   UID %-8s %s", uid, filename)
-        for filename in untracked:
-            logger.info("  [UNTRACKED]     %s", filename)
-        for uid, remote_size in remote_only:
-            logger.info("  [REMOTE_ONLY]   UID %-8s (%d bytes)", uid, remote_size)
-        for uid, filename, local_size, remote_size in size_mismatch:
-            logger.info(
-                "  [SIZE_MISMATCH] UID %-8s %s (local=%d, server=%d)",
-                uid,
-                filename,
-                local_size,
-                remote_size,
-            )
-
-    if total_remote_only == 0 and total_size_mismatch == 0 and total_local_extra == 0 and total_untracked == 0:
-        logger.info("No differences found.")
-    else:
-        logger.info("")
-        logger.info(
-            "Diff summary: local_extra=%d, untracked=%d, remote_only=%d, size_mismatch=%d",
-            total_local_extra,
-            total_untracked,
-            total_remote_only,
-            total_size_mismatch,
-        )
 
 
 def _run() -> None:
