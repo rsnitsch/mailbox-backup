@@ -135,9 +135,27 @@ class ImapSession:
         """Open a fresh SSL connection and authenticate."""
         self.close()
         conn = imaplib.IMAP4_SSL(self.host, self.port, timeout=self.timeout, ssl_context=self.ssl_context)
+
+        # Log negotiated TLS protocol, cipher suite, and key exchange group (Python 3.15+)
+        sock = conn.socket()
+        if isinstance(sock, ssl.SSLSocket):
+            cipher = sock.cipher()
+            group_fn = getattr(sock, "group", None)
+            group = group_fn() if callable(group_fn) else None
+            if cipher is not None:
+                cipher_name, tls_version, secret_bits = cipher
+                group_info = f", group={group}" if group else ""
+                logger.info(
+                    "TLS connection established: %s, cipher=%s (%d bits)%s",
+                    tls_version,
+                    cipher_name,
+                    secret_bits,
+                    group_info,
+                )
+
         conn.login(self.user, self.password)
         self.conn = conn
-        logger.debug("Connected to %s:%d as %s", self.host, self.port, self.user)
+        logger.info("Connected to %s:%d as %s", self.host, self.port, self.user)
 
         if self.current_folder is not None:
             status, _ = self.conn.select(f'"{self.current_folder}"', readonly=True)

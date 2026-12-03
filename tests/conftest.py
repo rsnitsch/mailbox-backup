@@ -115,6 +115,9 @@ class FakeIMAP4SSL:
             return (code, [uv.encode("ascii")])
         return (code, [None])
 
+    def socket(self) -> None:
+        """Return None to mimic a mock connection without a real SSLSocket."""
+
     def list(self) -> tuple[str, list[bytes]]:
         raw = [f'(\\HasNoChildren) "{self.delimiter}" "{name}"'.encode("ascii") for name in self.folders]
         return ("OK", raw)
