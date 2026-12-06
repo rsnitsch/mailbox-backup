@@ -1,6 +1,6 @@
 [project]
 name = "mailbox-backup"
-version = "0.3.1"
+version = "0.3.2"
 description = "Create a local copy of your e-mail account via IMAP"
 readme = "README.md"
 license = "MIT"
@@ -40,11 +40,12 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-    "pyrefly>=1.5.1",
+    "ast-grep-cli>=0.51.3",
+    "pyrefly>=1.5.0",
     "pytest>=9.2.0",
     "pytest-cov>=7.1.0",
     "ruff>=0.17.6",
-    "types-tqdm>=4.70.0.20261201",
+    "types-tqdm>=4.70.0.20261122",
 ]
 
 [project.scripts]
@@ -74,3 +75,14 @@ python-version = "3.12"
 
 [tool.ruff]
 line-length = 120
+
+[tool.ruff.lint]
+extend-select = ["S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101"]
+
+[tool.uv]
+exclude-newer = "3d"
+no-build = true
+prerelease = "disallow"

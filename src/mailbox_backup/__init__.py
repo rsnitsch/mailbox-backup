@@ -131,13 +131,31 @@ class ImapSession:
     ) -> None:
         self.close()
 
-    def connect(self) -> None:
+    def connect(self) -> imaplib.IMAP4_SSL:
         """Open a fresh SSL connection and authenticate."""
         self.close()
         conn = imaplib.IMAP4_SSL(self.host, self.port, timeout=self.timeout, ssl_context=self.ssl_context)
+
+        # Log negotiated TLS protocol, cipher suite, and key exchange group (Python 3.15+)
+        sock = conn.socket()
+        if isinstance(sock, ssl.SSLSocket):
+            cipher = sock.cipher()
+            group_fn = getattr(sock, "group", None)
+            group = group_fn() if callable(group_fn) else None
+            if cipher is not None:
+                cipher_name, tls_version, secret_bits = cipher
+                group_info = f", group={group}" if group else ""
+                logger.info(
+                    "TLS connection established: %s, cipher=%s (%d bits)%s",
+                    tls_version,
+                    cipher_name,
+                    secret_bits,
+                    group_info,
+                )
+
         conn.login(self.user, self.password)
         self.conn = conn
-        logger.debug("Connected to %s:%d as %s", self.host, self.port, self.user)
+        logger.info("Connected to %s:%d as %s", self.host, self.port, self.user)
 
         if self.current_folder is not None:
             status, _ = self.conn.select(f'"{self.current_folder}"', readonly=True)
@@ -145,6 +163,8 @@ class ImapSession:
                 raise imaplib.IMAP4.abort(f"Failed to re-select folder: {self.current_folder}")
             self.current_uidvalidity = self._extract_uidvalidity(self.conn)
             logger.debug("Re-selected folder: %s (UIDVALIDITY=%s)", self.current_folder, self.current_uidvalidity)
+
+        return conn
 
     def close(self) -> None:
         """Close the current connection without raising if the socket is already dead."""
@@ -158,11 +178,9 @@ class ImapSession:
     def _run_with_retry(self, op_name: str, func: Callable[[imaplib.IMAP4_SSL], T]) -> T:
         """Execute an IMAP operation, reconnecting with exponential backoff on transient failures."""
         for attempt in range(1, self.max_retries + 1):
-            if self.conn is None:
-                self.connect()
+            conn = self.conn if self.conn is not None else self.connect()
             try:
-                assert self.conn is not None
-                return func(self.conn)
+                return func(conn)
             except RETRIABLE_ERRORS as exc:
                 if attempt >= self.max_retries:
                     logger.error("IMAP %s failed after %d attempts: %s", op_name, self.max_retries, exc)
@@ -187,8 +205,7 @@ class ImapSession:
         self.current_folder = None
         self.current_uidvalidity = None
         result = self._run_with_retry(f"SELECT {raw_folder}", lambda c: c.select(f'"{raw_folder}"', readonly=True))
-        if result[0] == "OK":
-            assert self.conn is not None
+        if result[0] == "OK" and self.conn is not None:
             self.current_folder = raw_folder
             self.current_uidvalidity = self._extract_uidvalidity(self.conn)
         return result
