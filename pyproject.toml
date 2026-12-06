@@ -1,6 +1,6 @@
 [project]
 name = "mailbox-backup"
-version = "0.3.1"
+version = "0.3.2"
 description = "Create a local copy of your e-mail account via IMAP"
 readme = "README.md"
 license = "MIT"
