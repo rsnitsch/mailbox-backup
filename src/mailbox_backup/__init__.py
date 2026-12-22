@@ -21,7 +21,7 @@ import sys
 import tempfile
 import time
 import unicodedata
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from datetime import datetime
 from email.header import decode_header
@@ -387,11 +387,22 @@ def build_base_filename(msg: Message, uid: str, args: argparse.Namespace) -> str
     return sanitized_base_filename
 
 
-def parse_folder_list(raw_folders: list[bytes]) -> list[tuple[str, str]]:
+def parse_folder_list(raw_folders: Sequence[bytes | tuple[bytes, bytes] | None]) -> list[tuple[str, str]]:
     """Parse IMAP LIST output into a list of (delimiter, raw_folder_name) tuples."""
     folders: list[tuple[str, str]] = []
     pattern = re.compile(r'^\([^)]*\)\s+(?:"([^"]+)"|NIL)\s+(?:"(.*)"|(.*))$')
     for item in raw_folders:
+        if not item:
+            continue
+        if isinstance(item, tuple):
+            # imaplib returns a (prefix, literal) pair followed by a separate trailer.
+            # Keep the quoted-string escaping used when SELECT wraps the raw name.
+            prefix, literal = item
+            marker = b"{%d}" % len(literal)
+            if not prefix.endswith(marker):
+                continue
+            escaped = literal.replace(b"\\", b"\\\\").replace(b'"', b'\\"')
+            item = prefix.removesuffix(marker) + b'"' + escaped + b'"'
         decoded = item.decode("ascii", errors="replace").strip()
         match = pattern.match(decoded)
         if not match:

@@ -89,3 +89,20 @@ def test_parse_folder_list() -> None:
         (".", "INBOX.Archive"),
         ("/", "UnquotedFolder"),
     ]
+
+
+def test_parse_folder_list_literals() -> None:
+    assert mb.parse_folder_list(
+        [
+            (b'() "." {12}', b"Team.Archive"),
+            b"",
+            (b"() NIL {7}", b'A "B"\\C'),
+            b"",
+            b'() "/" INBOX',
+        ]
+    ) == [
+        (".", "Team.Archive"),
+        ("/", r"A \"B\"\\C"),
+        ("/", "INBOX"),
+    ]
+    assert mb.parse_folder_list([None]) == []
